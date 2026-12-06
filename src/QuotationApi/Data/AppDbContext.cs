@@ -13,6 +13,8 @@ public class AppDbContext : DbContext
     public DbSet<AppUser> Users => Set<AppUser>();
     public DbSet<PortalContact> PortalContacts => Set<PortalContact>();
     public DbSet<PortalQuote> PortalQuotes => Set<PortalQuote>();
+    public DbSet<LabTest> LabTests => Set<LabTest>();
+    public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -24,8 +26,14 @@ public class AppDbContext : DbContext
         b.Entity<QuotationItem>().Property(i => i.GstRate).HasPrecision(5, 2);
 
         b.Entity<AppUser>().HasIndex(u => u.Email).IsUnique();
-        b.Entity<PortalContact>().HasKey(c => new { c.Owner, c.Id });
-        b.Entity<PortalQuote>().HasKey(q => new { q.Owner, q.Id });
+        b.Entity<PortalContact>().HasKey(c => c.Id);
+        b.Entity<PortalContact>().HasIndex(c => c.OwnerEmail);
+        b.Entity<PortalContact>().HasIndex(c => c.Department);
+        b.Entity<PortalQuote>().HasKey(q => q.Id);
+        b.Entity<PortalQuote>().HasIndex(q => q.OwnerEmail);
+        b.Entity<PortalQuote>().HasIndex(q => q.Department);
         b.Entity<PortalQuote>().Property(q => q.FinalAmount).HasPrecision(18, 2);
+        b.Entity<LabTest>().HasKey(t => t.Id);
+        b.Entity<AuditLog>().HasIndex(a => a.At);
     }
 }

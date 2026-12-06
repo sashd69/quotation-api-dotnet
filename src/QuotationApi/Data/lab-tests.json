@@ -1,0 +1,272 @@
+[
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440010",
+  "name": "Pesticide Residue Analysis",
+  "category": "Food and agriculture",
+  "subcategory": "Chemical Analysis",
+  "description": "Multi-residue analysis of pesticides in food products using GC-MS/LC-MS techniques",
+  "unitPrice": 12500,
+  "turnaroundTime": 24,
+  "accreditation": [
+   "ISO 17025",
+   "NABL"
+  ],
+  "methodology": "GC-MS/LC-MS",
+  "sampleRequirements": "500g representative sample",
+  "isActive": true,
+  "popularity": 95,
+  "department": "Food and agriculture"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440011",
+  "name": "XRF Elemental Analysis",
+  "category": "Ores and minerals",
+  "subcategory": "Compositional Analysis",
+  "description": "X-Ray Fluorescence analysis for major and trace elements in mineral samples",
+  "unitPrice": 8500,
+  "turnaroundTime": 8,
+  "accreditation": [
+   "ISO 17025",
+   "NABL"
+  ],
+  "methodology": "X-Ray Fluorescence (XRF)",
+  "sampleRequirements": "100g pulverized sample",
+  "isActive": true,
+  "popularity": 88,
+  "department": "Ores and minerals"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440012",
+  "name": "Tensile Strength Testing",
+  "category": "Materials",
+  "subcategory": "Mechanical Testing",
+  "description": "Determination of tensile strength, yield strength, and elongation properties",
+  "unitPrice": 6500,
+  "turnaroundTime": 4,
+  "accreditation": [
+   "ISO 17025",
+   "NABL"
+  ],
+  "methodology": "Universal Testing Machine (UTM)",
+  "sampleRequirements": "Standard test specimens as per ASTM/IS standards",
+  "isActive": true,
+  "popularity": 76,
+  "department": "Materials"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440013",
+  "name": "Water Quality Analysis",
+  "category": "Environmental",
+  "subcategory": "Chemical Analysis",
+  "description": "Comprehensive analysis of drinking water parameters including pH, hardness, heavy metals",
+  "unitPrice": 5200,
+  "turnaroundTime": 48,
+  "accreditation": [
+   "ISO 17025",
+   "NABL"
+  ],
+  "methodology": "ICP-MS, Ion Chromatography",
+  "sampleRequirements": "2L water sample in sterile containers",
+  "isActive": true,
+  "popularity": 82,
+  "department": "Environmental"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440014",
+  "name": "Drug Purity Analysis (HPLC)",
+  "category": "Pharmaceutical",
+  "subcategory": "Quality Control",
+  "description": "High Performance Liquid Chromatography for drug purity and potency determination",
+  "unitPrice": 9800,
+  "turnaroundTime": 24,
+  "accreditation": [
+   "ISO 17025",
+   "WHO-GMP"
+  ],
+  "methodology": "HPLC",
+  "sampleRequirements": "10 tablets or 5g powder",
+  "isActive": true,
+  "popularity": 91,
+  "department": "Pharmaceutical"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440015",
+  "name": "Nutritional Analysis",
+  "category": "Food and agriculture",
+  "subcategory": "Compositional Analysis",
+  "description": "Complete nutritional profiling including proteins, fats, carbohydrates, vitamins, minerals",
+  "unitPrice": 7800,
+  "turnaroundTime": 96,
+  "accreditation": [
+   "ISO 17025",
+   "FSSAI"
+  ],
+  "methodology": "Kjeldahl, Soxhlet, HPLC",
+  "sampleRequirements": "500g homogenized sample",
+  "isActive": true,
+  "popularity": 73,
+  "department": "Food and agriculture"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440016",
+  "name": "Particle Size Analysis",
+  "category": "Ores and minerals",
+  "subcategory": "Physical Testing",
+  "description": "Laser diffraction particle size distribution analysis for mineral powders",
+  "unitPrice": 4200,
+  "turnaroundTime": 4,
+  "accreditation": [
+   "ISO 17025",
+   "NABL"
+  ],
+  "methodology": "Laser Diffraction",
+  "sampleRequirements": "50g representative powder sample",
+  "isActive": true,
+  "popularity": 67,
+  "department": "Ores and minerals"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440017",
+  "name": "Hardness Testing (Rockwell/Brinell)",
+  "category": "Materials",
+  "subcategory": "Mechanical Testing",
+  "description": "Surface hardness measurement using Rockwell and Brinell testing methods",
+  "unitPrice": 3200,
+  "turnaroundTime": 2,
+  "accreditation": [
+   "ISO 17025",
+   "NABL"
+  ],
+  "methodology": "Rockwell/Brinell Hardness Tester",
+  "sampleRequirements": "Flat test surface minimum 20mm x 20mm",
+  "isActive": true,
+  "popularity": 84,
+  "department": "Materials"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440018",
+  "name": "Soil Contamination Testing",
+  "category": "Environmental",
+  "subcategory": "Environmental Monitoring",
+  "description": "Analysis of heavy metals, pesticides, and organic pollutants in soil samples",
+  "unitPrice": 11500,
+  "turnaroundTime": 72,
+  "accreditation": [
+   "ISO 17025",
+   "CPCB"
+  ],
+  "methodology": "ICP-MS, GC-MS",
+  "sampleRequirements": "1kg soil sample from multiple points",
+  "isActive": true,
+  "popularity": 78,
+  "department": "Environmental"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440019",
+  "name": "Dissolution Testing",
+  "category": "Pharmaceutical",
+  "subcategory": "Quality Control",
+  "description": "In-vitro dissolution rate testing for solid dosage forms as per pharmacopoeia",
+  "unitPrice": 8200,
+  "turnaroundTime": 48,
+  "accreditation": [
+   "ISO 17025",
+   "WHO-GMP"
+  ],
+  "methodology": "USP Dissolution Apparatus",
+  "sampleRequirements": "12 tablets/capsules",
+  "isActive": true,
+  "popularity": 85,
+  "department": "Pharmaceutical"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440020",
+  "name": "Microbiological Testing (Food)",
+  "category": "Food and agriculture",
+  "subcategory": "Microbiological Analysis",
+  "description": "Detection of pathogenic bacteria, yeast, mold count in food products",
+  "unitPrice": 6800,
+  "turnaroundTime": 120,
+  "accreditation": [
+   "ISO 17025",
+   "FSSAI"
+  ],
+  "methodology": "Culture Methods, PCR",
+  "sampleRequirements": "200g sample in sterile conditions",
+  "isActive": true,
+  "popularity": 89,
+  "department": "Food and agriculture"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440021",
+  "name": "Thermal Analysis (DSC/TGA)",
+  "category": "Materials",
+  "subcategory": "Thermal Testing",
+  "description": "Differential Scanning Calorimetry and Thermogravimetric Analysis",
+  "unitPrice": 9500,
+  "turnaroundTime": 24,
+  "accreditation": [
+   "ISO 17025",
+   "NABL"
+  ],
+  "methodology": "DSC/TGA",
+  "sampleRequirements": "10-20mg solid sample",
+  "isActive": true,
+  "popularity": 62,
+  "department": "Materials"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440022",
+  "name": "Ore Assay (Fire Assay)",
+  "category": "Ores and minerals",
+  "subcategory": "Precious Metals",
+  "description": "Fire assay method for gold, silver, and platinum group metals in ore samples",
+  "unitPrice": 15000,
+  "turnaroundTime": 48,
+  "accreditation": [
+   "ISO 17025",
+   "NABL"
+  ],
+  "methodology": "Fire Assay with ICP-OES finish",
+  "sampleRequirements": "500g representative ore sample",
+  "isActive": true,
+  "popularity": 71,
+  "department": "Ores and minerals"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440023",
+  "name": "Air Quality Monitoring",
+  "category": "Environmental",
+  "subcategory": "Ambient Monitoring",
+  "description": "PM2.5, PM10, SO2, NOx, and other air pollutants measurement",
+  "unitPrice": 18500,
+  "turnaroundTime": 168,
+  "accreditation": [
+   "ISO 17025",
+   "CPCB"
+  ],
+  "methodology": "Continuous Ambient Air Monitoring",
+  "sampleRequirements": "7-day continuous monitoring setup",
+  "isActive": true,
+  "popularity": 75,
+  "department": "Environmental"
+ },
+ {
+  "id": "550e8400-e29b-41d4-a716-446655440024",
+  "name": "Stability Testing (ICH Guidelines)",
+  "category": "Pharmaceutical",
+  "subcategory": "Stability Studies",
+  "description": "Long-term and accelerated stability testing as per ICH guidelines",
+  "unitPrice": 25000,
+  "turnaroundTime": 2160,
+  "accreditation": [
+   "ISO 17025",
+   "WHO-GMP"
+  ],
+  "methodology": "ICH Stability Protocol",
+  "sampleRequirements": "100 units for complete study",
+  "isActive": true,
+  "popularity": 68,
+  "department": "Pharmaceutical"
+ }
+]

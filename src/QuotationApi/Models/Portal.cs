@@ -1,7 +1,7 @@
 namespace QuotationApi.Models;
 
-// Tables used by the React sales portal. Each row keeps a few searchable columns plus the
-// portal's full record as JSON, so the portal can add fields without a schema change.
+// Tables used by the React sales portal. Each row keeps the columns the server filters and totals on,
+// plus the portal's full record as JSON for the nested parts (status history, test lines, versions).
 
 public class AppUser
 {
@@ -13,28 +13,57 @@ public class AppUser
     public string Role { get; set; } = "";           // sales | support | management | admin
     public string Department { get; set; } = "";
     public string DepartmentId { get; set; } = "";
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime? LastLoginAt { get; set; }
 }
 
 public class PortalContact
 {
-    public string Owner { get; set; } = "";          // user email
     public string Id { get; set; } = "";
+    public string OwnerEmail { get; set; } = "";
+    public string Department { get; set; } = "";
     public string CustomerName { get; set; } = "";
-    public string Status { get; set; } = "";
-    public string Json { get; set; } = "{}";
+    public string Company { get; set; } = "";
+    public string Status { get; set; } = "";         // progress status
+    public string Priority { get; set; } = "";
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    public string Json { get; set; } = "{}";
 }
 
 public class PortalQuote
 {
-    public string Owner { get; set; } = "";
-    public string Id { get; set; } = "";
+    public string Id { get; set; } = "";             // quote number, e.g. Q-2026-0001
+    public string OwnerEmail { get; set; } = "";
+    public string Department { get; set; } = "";
     public string Title { get; set; } = "";
     public string CustomerName { get; set; } = "";
     public string Status { get; set; } = "";
     public decimal FinalAmount { get; set; }
-    public string Json { get; set; } = "{}";
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    public string Json { get; set; } = "{}";
+}
+
+public class LabTest
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Category { get; set; } = "";
+    public bool IsActive { get; set; } = true;
+    public string Json { get; set; } = "{}";
+}
+
+public class AuditLog
+{
+    public int Id { get; set; }
+    public DateTime At { get; set; } = DateTime.UtcNow;
+    public string UserEmail { get; set; } = "";
+    public string Action { get; set; } = "";
+    public string Module { get; set; } = "";
+    public string Details { get; set; } = "";
+    public bool Success { get; set; } = true;
 }
 
 public record LoginRequest(string Email, string Password);

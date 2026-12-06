@@ -1,3 +1,4 @@
+using QuotationApi;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
@@ -74,6 +75,24 @@ using (var scope = app.Services.CreateScope())
             U("support@shivaanalyticals.com", "Support", "Specialist", "support", "Environmental", "4"),
             U("management@shivaanalyticals.com", "Management", "Director", "management", "Pharmaceutical", "5"));
         seedDb.SaveChanges();
+    }
+}
+
+// Reference data: the laboratory test catalogue used when building quotations.
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    var file = Path.Combine(app.Environment.ContentRootPath, "Data", "lab-tests.json");
+    if (!db.LabTests.Any() && File.Exists(file))
+    {
+        foreach (var t in System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsArray())
+            db.LabTests.Add(new LabTest
+            {
+                Id = t!["id"]!.GetValue<string>(), Name = t["name"]!.GetValue<string>(),
+                Category = t["category"]!.GetValue<string>(), IsActive = t["isActive"]?.GetValue<bool>() ?? true,
+                Json = t.ToJsonString()
+            });
+        db.SaveChanges();
     }
 }
 
@@ -163,19 +182,36 @@ string RoleClaim(string role) => char.ToUpper(role[0]) + role[1..];
 app.MapPost("/auth/login", async (LoginRequest req, AppDbContext db) =>
 {
     var email = (req.Email ?? "").Trim().ToLowerInvariant();
-    var u = await db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Email == email);
-    if (u is null || !PasswordHasher.Verify(req.Password ?? "", u.PasswordHash))
+    var u = await db.Users.FirstOrDefaultAsync(x => x.Email == email);
+    if (u is null || !u.IsActive || !PasswordHasher.Verify(req.Password ?? "", u.PasswordHash))
+    {
+        PortalEndpoints.Audit(db, email, "Sign in failed", "Authentication", "Wrong email or password, or account disabled", ok: false);
+        await db.SaveChangesAsync();
         return Results.Json(new { error = "Invalid email or password" }, statusCode: 401);
+    }
 
-    var claims = new[] { new Claim(ClaimTypes.Name, u.Email), new Claim(ClaimTypes.Role, RoleClaim(u.Role)) };
+    u.LastLoginAt = DateTime.UtcNow;
+    PortalEndpoints.Audit(db, u.Email, "Signed in", "Authentication", u.Role);
+    await db.SaveChangesAsync();
+    return Results.Ok(IssueLogin(u));
+});
+
+object IssueLogin(AppUser u)
+{
+    var claims = new[]
+    {
+        new Claim(ClaimTypes.Name, u.Email), new Claim(ClaimTypes.Role, RoleClaim(u.Role)),
+        new Claim(ClaimTypes.NameIdentifier, u.Id.ToString()),
+        new Claim(ClaimTypes.GivenName, u.FirstName), new Claim(ClaimTypes.Surname, u.LastName)
+    };
     var jwt = new JwtSecurityToken(claims: claims, expires: DateTime.UtcNow.AddHours(8),
         signingCredentials: new SigningCredentials(key, SecurityAlgorithms.HmacSha256));
-    return Results.Ok(new
+    return new
     {
         token = new JwtSecurityTokenHandler().WriteToken(jwt),
         user = new { id = u.Id.ToString(), u.Email, u.FirstName, u.LastName, u.Role, u.Department, u.DepartmentId }
-    });
-});
+    };
+}
 
 // Self-service sign-up. Only Sales and Support can be chosen; Management and Admin accounts are created by an administrator.
 app.MapPost("/auth/register", async (RegisterRequest req, AppDbContext db) =>
@@ -197,80 +233,12 @@ app.MapPost("/auth/register", async (RegisterRequest req, AppDbContext db) =>
         Email = email, FirstName = first, LastName = last, Role = role,
         PasswordHash = PasswordHasher.Hash(req.Password!)
     });
+    PortalEndpoints.Audit(db, email, "Account created", "Authentication", role);
     try { await db.SaveChangesAsync(); }
     catch (DbUpdateException) { return Results.Conflict(new { error = "An account with this email already exists." }); }
     return Results.Created("/auth/login", new { email, role });
 });
 
-// ---- Sales portal: contacts and quotations ----
-// GET returns the signed-in user's records; PUT replaces that user's whole list in one transaction.
-static string JsonArray(IEnumerable<string> items) => "[" + string.Join(",", items) + "]";
-static string Str(JsonElement e, string name) =>
-    e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
-static decimal Num(JsonElement e, string name) =>
-    e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDecimal() : 0m;
-static string Cut(string s, int max) => s.Length <= max ? s : s[..max];
-
-var portal = app.MapGroup("/api/portal").RequireAuthorization();
-
-portal.MapGet("/contacts", async (ClaimsPrincipal user, AppDbContext db) =>
-{
-    var owner = user.Identity!.Name!;
-    var rows = await db.PortalContacts.AsNoTracking().Where(c => c.Owner == owner).OrderBy(c => c.UpdatedAt).Select(c => c.Json).ToListAsync();
-    return Results.Content(JsonArray(rows), "application/json");
-});
-
-portal.MapPut("/contacts", async (JsonElement body, ClaimsPrincipal user, AppDbContext db) =>
-{
-    if (body.ValueKind != JsonValueKind.Array) return Results.BadRequest("Expected a JSON array.");
-    var owner = user.Identity!.Name!;
-    var rows = new List<PortalContact>();
-    foreach (var e in body.EnumerateArray())
-    {
-        var id = Str(e, "id");
-        if (id == "") return Results.BadRequest("Every contact needs an id.");
-        rows.Add(new PortalContact
-        {
-            Owner = owner, Id = Cut(id, 100), CustomerName = Cut(Str(e, "customerName"), 200),
-            Status = Cut(Str(e, "progressStatus"), 50), Json = e.GetRawText()
-        });
-    }
-    await using var tx = await db.Database.BeginTransactionAsync();
-    db.PortalContacts.RemoveRange(db.PortalContacts.Where(c => c.Owner == owner));
-    db.PortalContacts.AddRange(rows.DistinctBy(r => r.Id));
-    await db.SaveChangesAsync();
-    await tx.CommitAsync();
-    return Results.Ok(new { saved = rows.Count });
-});
-
-portal.MapGet("/quotes", async (ClaimsPrincipal user, AppDbContext db) =>
-{
-    var owner = user.Identity!.Name!;
-    var rows = await db.PortalQuotes.AsNoTracking().Where(q => q.Owner == owner).OrderBy(q => q.UpdatedAt).Select(q => q.Json).ToListAsync();
-    return Results.Content(JsonArray(rows), "application/json");
-});
-
-portal.MapPut("/quotes", async (JsonElement body, ClaimsPrincipal user, AppDbContext db) =>
-{
-    if (body.ValueKind != JsonValueKind.Array) return Results.BadRequest("Expected a JSON array.");
-    var owner = user.Identity!.Name!;
-    var rows = new List<PortalQuote>();
-    foreach (var e in body.EnumerateArray())
-    {
-        var id = Str(e, "id");
-        if (id == "") return Results.BadRequest("Every quote needs an id.");
-        rows.Add(new PortalQuote
-        {
-            Owner = owner, Id = Cut(id, 100), Title = Cut(Str(e, "title"), 300), CustomerName = Cut(Str(e, "customerName"), 200),
-            Status = Cut(Str(e, "status"), 50), FinalAmount = Num(e, "finalAmount"), Json = e.GetRawText()
-        });
-    }
-    await using var tx = await db.Database.BeginTransactionAsync();
-    db.PortalQuotes.RemoveRange(db.PortalQuotes.Where(q => q.Owner == owner));
-    db.PortalQuotes.AddRange(rows.DistinctBy(r => r.Id));
-    await db.SaveChangesAsync();
-    await tx.CommitAsync();
-    return Results.Ok(new { saved = rows.Count });
-});
+PortalEndpoints.Map(app);
 
 app.Run();
