@@ -3,7 +3,7 @@
 REST backend for a quotation / sales workflow: GST calculation, role-based access, contact logs, status tracking.
 Mirrors the domain of a React + SQL Server quotation portal I built during an internship, rebuilt in C#/.NET.
 
-**Stack:** C#, ASP.NET Core 8 Minimal APIs, Entity Framework Core (SQLite default, SQL Server via connection string), JWT auth, Swagger, xUnit
+**Stack:** C#, ASP.NET Core 8 Minimal APIs, Entity Framework Core (PostgreSQL in production; SQL Server or SQLite locally), JWT auth, Swagger, xUnit
 
 ## Run
 ```bash
@@ -46,8 +46,14 @@ How it behaves like a real backend:
 - Passwords are PBKDF2-hashed. Important actions are written to an audit log.
 - Dashboard and analytics figures are calculated from saved data (nothing is hard-coded).
 
-Run it with `./run-sqlserver.ps1` (SQL Server Express, database `ShivaPortal`), then start the portal with `VITE_API_URL=http://localhost:5099`.
-The schema is created with `EnsureCreated`, so after a model change drop the `ShivaPortal` database and start again. Migrations would be the next step.
+**Databases.** PostgreSQL is the production database and its schema is managed with EF Core migrations (`Data/Migrations`, applied automatically on start).
+For quick local work the same code also runs on SQL Server Express (`./run-sqlserver.ps1`, database `ShivaPortal`) or SQLite; those create their tables
+with `EnsureCreated`, so after a model change drop the local database and start again. Start the portal with `VITE_API_URL=http://localhost:5099`.
+
+**Going live:** see `DEPLOY.md` (Render + PostgreSQL, with a Dockerfile and `render.yaml`). In production there are no demo accounts, no token shortcut,
+no Swagger, CORS is limited to the sites you list, sign-in attempts are rate limited, disabled accounts stop working immediately, and the first administrator comes from configuration.
+
+**Tests:** `dotnet test` runs 35 tests, including end-to-end HTTP tests of roles, ownership, server-side totals, approvals, settings, and production safety.
 
 ## Notes
 - `/auth/token` is a demo shortcut; a real deployment would use an identity provider.

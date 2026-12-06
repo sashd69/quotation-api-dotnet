@@ -47,7 +47,8 @@ public static class PortalEndpoints
         return 0m;
     }
     static string Cut(string? s, int max) => string.IsNullOrEmpty(s) ? "" : s.Length <= max ? s : s[..max];
-    static string Iso(DateTime t) => t.ToString("o", CultureInfo.InvariantCulture);
+    /// <summary>Times are stored as UTC; always send them with a trailing Z so browsers show the right local time.
+    static string Iso(DateTime t) => DateTime.SpecifyKind(t, DateTimeKind.Utc).ToString("o", CultureInfo.InvariantCulture);
     static IResult Bad(string message) => Results.BadRequest(new { error = message });
     static IResult Json(IEnumerable<string> rows) => Results.Content("[" + string.Join(",", rows) + "]", "application/json");
 

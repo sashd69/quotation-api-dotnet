@@ -320,3 +320,17 @@ public class ConfigHelpersTests
     public void Provider_is_detected_from_the_connection_string(string cs, DbKind expected) =>
         Assert.Equal(expected, DbProvider.Detect(cs));
 }
+
+public class CatalogueTests : IClassFixture<ApiFactory>
+{
+    private readonly ApiFactory _f;
+    public CatalogueTests(ApiFactory f) => _f = f;
+
+    [Fact]
+    public async Task The_test_catalogue_is_loaded_from_inside_the_program()
+    {
+        var sales = await _f.SignedIn("sales@shivaanalyticals.com");
+        var tests = await (await sales.GetAsync("/api/tests")).Json();
+        Assert.True(tests.GetArrayLength() >= 15);
+    }
+}

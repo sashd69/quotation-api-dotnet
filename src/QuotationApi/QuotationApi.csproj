@@ -13,6 +13,7 @@
     <PackageReference Include="Swashbuckle.AspNetCore" Version="6.*" />
   </ItemGroup>
   <ItemGroup>
-    <Content Update="Data\lab-tests.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- The laboratory test catalogue ships inside the program, so it is always there when deployed -->
+    <EmbeddedResource Include="Data\lab-tests.json" LogicalName="lab-tests.json" />
   </ItemGroup>
 </Project>

@@ -18,17 +18,21 @@ public static class SeedData
         var missing = SettingsService.Defaults().Where(s => !existing.Contains(s.Key)).ToList();
         if (missing.Count > 0) { db.AppSettings.AddRange(missing); db.SaveChanges(); }
 
-        var file = Path.Combine(contentRoot, "Data", "lab-tests.json");
-        if (!db.LabTests.Any() && File.Exists(file))
+        if (!db.LabTests.Any())
         {
-            foreach (var t in System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsArray())
-                db.LabTests.Add(new LabTest
-                {
-                    Id = t!["id"]!.GetValue<string>(), Name = t["name"]!.GetValue<string>(),
-                    Category = t["category"]!.GetValue<string>(), IsActive = t["isActive"]?.GetValue<bool>() ?? true,
-                    Json = t.ToJsonString()
-                });
-            db.SaveChanges();
+            using var stream = typeof(SeedData).Assembly.GetManifestResourceStream("lab-tests.json");
+            if (stream is not null)
+            {
+                using var reader = new StreamReader(stream);
+                foreach (var t in System.Text.Json.Nodes.JsonNode.Parse(reader.ReadToEnd())!.AsArray())
+                    db.LabTests.Add(new LabTest
+                    {
+                        Id = t!["id"]!.GetValue<string>(), Name = t["name"]!.GetValue<string>(),
+                        Category = t["category"]!.GetValue<string>(), IsActive = t["isActive"]?.GetValue<bool>() ?? true,
+                        Json = t.ToJsonString()
+                    });
+                db.SaveChanges();
+            }
         }
 
         if (db.Users.Any()) return;
