@@ -16,23 +16,41 @@ using QuotationApi.Services;
 var builder = WebApplication.CreateBuilder(args);
 var isDev = builder.Environment.IsDevelopment();
 
+// One-laptop version: everything lives in the program's own folder and is only reachable from this computer.
+var desktop = builder.Configuration.GetValue("App:DesktopMode", false);
+var appFolder = AppContext.BaseDirectory;
+var dataFolder = builder.Configuration["App:DataFolder"] is { Length: > 0 } dataOverride ? dataOverride : Path.Combine(appFolder, "Data");
+var webFolder = builder.Configuration["App:WebFolder"] is { Length: > 0 } webOverride ? webOverride : Path.Combine(appFolder, "wwwroot");
+if (desktop)
+{
+    Directory.CreateDirectory(dataFolder);
+    builder.WebHost.UseUrls($"http://127.0.0.1:{builder.Configuration.GetValue("App:Port", 5099)}");
+}
 // Hosts such as Render tell the app which port to listen on.
-if (Environment.GetEnvironmentVariable("PORT") is { Length: > 0 } port)
+else if (Environment.GetEnvironmentVariable("PORT") is { Length: > 0 } port)
     builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 
 // ---- database: PostgreSQL in production (migrations), SQL Server or SQLite for local work ----
-var cs = DbProvider.NormalizeConnectionString(builder.Configuration.GetConnectionString("Default")
+var cs = desktop
+    ? $"Data Source={Path.Combine(dataFolder, "quotations.db")}"
+    : DbProvider.NormalizeConnectionString(builder.Configuration.GetConnectionString("Default")
          ?? Environment.GetEnvironmentVariable("DATABASE_URL") ?? "Data Source=quotations.db");
 var provider = DbProvider.Detect(cs);
-builder.Services.AddDbContext<AppDbContext>(o =>
+switch (provider)
 {
-    switch (provider)
-    {
-        case DbKind.Postgres: o.UseNpgsql(cs); break;
-        case DbKind.SqlServer: o.UseSqlServer(cs); break;
-        default: o.UseSqlite(cs); break;
-    }
-});
+    case DbKind.Postgres: builder.Services.AddDbContext<AppDbContext>(o => o.UseNpgsql(cs)); break;
+    case DbKind.SqlServer: builder.Services.AddDbContext<AppDbContext>(o => o.UseSqlServer(cs)); break;
+    default:
+        // SQLite uses its own context (and migrations); the rest of the app still asks for AppDbContext
+        builder.Services.AddDbContext<AppDbContextSqlite>(o => o.UseSqlite(cs));
+        builder.Services.AddScoped<AppDbContext>(sp => sp.GetRequiredService<AppDbContextSqlite>());
+        break;
+}
+if (desktop)
+{
+    var backupFolder = builder.Configuration["App:BackupFolder"] is { Length: > 0 } custom ? custom : Path.Combine(Path.GetDirectoryName(dataFolder.TrimEnd(Path.DirectorySeparatorChar)) ?? appFolder, "Backups");
+    builder.Services.AddHostedService(sp => new BackupService(sp.GetRequiredService<IServiceScopeFactory>(), backupFolder, sp.GetRequiredService<ILogger<BackupService>>()));
+}
 builder.Services.AddScoped<ITaxCalculator, TaxCalculator>();
 builder.Services.AddMemoryCache();
 builder.Services.AddScoped<SettingsService>();
@@ -46,6 +64,13 @@ builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
 
 // ---- sign-in tokens ----
 var jwtKey = builder.Configuration["Jwt:Key"];
+if (string.IsNullOrWhiteSpace(jwtKey) && desktop)
+{
+    // Created once on first start and kept next to the database
+    var keyFile = Path.Combine(dataFolder, "secret.key");
+    if (!File.Exists(keyFile)) File.WriteAllText(keyFile, Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(48)));
+    jwtKey = File.ReadAllText(keyFile).Trim();
+}
 if (string.IsNullOrWhiteSpace(jwtKey))
 {
     if (!isDev) throw new InvalidOperationException("Jwt:Key must be set (at least 32 characters) outside development.");
@@ -117,9 +142,9 @@ var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    if (provider == DbKind.Postgres) db.Database.Migrate();   // versioned schema changes
-    else db.Database.EnsureCreated();                         // quick local databases
-    SeedData.Run(db, app.Configuration, isDev, app.Environment.ContentRootPath, app.Logger);
+    if (provider == DbKind.SqlServer) db.Database.EnsureCreated();   // quick local development database
+    else db.Database.Migrate();                                      // versioned schema changes (PostgreSQL and SQLite)
+    SeedData.Run(db, app.Configuration, isDev, desktop, dataFolder, app.Logger);
 }
 
 app.UseForwardedHeaders();
@@ -132,6 +157,15 @@ app.Use(async (ctx, next) =>
     ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
     await next();
 });
+
+// The one-laptop version serves the website itself, so there is a single thing to start
+var serveSite = desktop && Directory.Exists(webFolder);
+var siteFiles = serveSite ? new Microsoft.Extensions.FileProviders.PhysicalFileProvider(webFolder) : null;
+if (serveSite)
+{
+    app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = siteFiles });
+    app.UseStaticFiles(new StaticFileOptions { FileProvider = siteFiles });
+}
 
 if (isDev || app.Configuration.GetValue("Swagger:Enabled", false))
 {
@@ -275,7 +309,7 @@ app.MapPost("/auth/register", async (RegisterRequest req, AppDbContext db, Setti
     if (!System.Net.Mail.MailAddress.TryCreate(email, out var parsed) || parsed.Address != email || email.Length > 200)
         return Results.BadRequest(new { error = "Enter a valid email address." });
     if ((req.Password ?? "").Length < minPassword) return Results.BadRequest(new { error = $"Password must be at least {minPassword} characters." });
-    if (role is not ("sales" or "support")) return Results.BadRequest(new { error = "Role must be Sales or Support." });
+    if (role is not ("sales" or "support") || (desktop && role != "sales")) return Results.BadRequest(new { error = desktop ? "Role must be Sales." : "Role must be Sales or Support." });
     if (await db.Users.AnyAsync(u => u.Email == email)) return Results.Conflict(new { error = "An account with this email already exists." });
 
     db.Users.Add(new AppUser
@@ -286,10 +320,30 @@ app.MapPost("/auth/register", async (RegisterRequest req, AppDbContext db, Setti
     PortalEndpoints.Audit(db, email, "Account created", "Authentication", role);
     try { await db.SaveChangesAsync(); }
     catch (DbUpdateException) { return Results.Conflict(new { error = "An account with this email already exists." }); }
+
+    // One-laptop version: once the owner has made their account, close sign-up (an admin can reopen it)
+    if (desktop && await db.Users.CountAsync(x => x.Role != "admin") == 1)
+    {
+        var flag = await db.AppSettings.FindAsync(SettingsService.AllowSelfSignup);
+        if (flag is not null) { flag.Value = "false"; flag.UpdatedAt = DateTime.UtcNow; flag.UpdatedBy = "System"; await db.SaveChangesAsync(); settings.Invalidate(); }
+    }
     return Results.Created("/auth/login", new { email, role });
 }).RequireRateLimiting("auth");
 
 PortalEndpoints.Map(app);
+
+// What the website needs to know before anyone signs in
+app.MapGet("/api/public-settings", async (SettingsService settings, AppDbContext db) => Results.Ok(new
+{
+    allowSelfSignup = await settings.GetBool(SettingsService.AllowSelfSignup, true),
+    selfApproval = await settings.GetBool(SettingsService.SelfApproval, false),
+    firstRun = desktop && !await db.Users.AnyAsync(u => u.Role != "admin"),
+    signupRoles = desktop ? new[] { "sales" } : new[] { "sales", "support" },
+    showDemoAccounts = app.Configuration.GetValue("Seed:DemoUsers", isDev && !desktop)
+}));
+
+// Page addresses the website handles itself (anything that is not an API call)
+if (serveSite) app.MapFallbackToFile("{**path:regex(^(?!api/|auth/|healthz).*$)}", "index.html", new StaticFileOptions { FileProvider = siteFiles });
 
 app.Run();
 

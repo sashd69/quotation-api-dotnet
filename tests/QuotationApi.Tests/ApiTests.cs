@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using QuotationApi.Data;
+using QuotationApi.Services;
 using Xunit;
 
 namespace QuotationApi.Tests;
@@ -332,5 +333,114 @@ public class CatalogueTests : IClassFixture<ApiFactory>
         var sales = await _f.SignedIn("sales@shivaanalyticals.com");
         var tests = await (await sales.GetAsync("/api/tests")).Json();
         Assert.True(tests.GetArrayLength() >= 15);
+    }
+}
+
+public class SelfApprovalTests
+{
+    [Fact]
+    public async Task Sales_can_approve_their_own_quotes_only_when_the_business_allows_it()
+    {
+        using var f = new ApiFactory();
+        var sales = await f.SignedIn("sales@shivaanalyticals.com");
+        var admin = await f.SignedIn("admin@shivaanalyticals.com");
+        var id = (await (await sales.PostAsJsonAsync("/api/quotes", Http.Quote("pending"))).Json()).GetProperty("id").GetString();
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await sales.PutAsJsonAsync($"/api/quotes/{id}/decision", new { status = "approved" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/admin/settings/quotes.selfApproval", new { value = "true" })).StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await sales.PutAsJsonAsync($"/api/quotes/{id}/decision", new { status = "approved" })).StatusCode);
+        var draft = (await (await sales.PostAsJsonAsync("/api/quotes", Http.Quote("draft"))).Json()).GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.OK, (await sales.PutAsJsonAsync($"/api/quotes/{draft}/decision", new { status = "approved" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await sales.PostAsJsonAsync("/api/quotes", Http.Quote("approved"))).StatusCode);
+
+        // somebody else's quote is still off limits
+        await f.CreateClient().PostAsJsonAsync("/auth/register", new { firstName = "Other", lastName = "Rep", email = "other@example.com", password = "otherpass1", role = "sales" });
+        var other = await f.SignedIn("other@example.com", "otherpass1");
+        var theirs = (await (await other.PostAsJsonAsync("/api/quotes", Http.Quote("pending"))).Json()).GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.Forbidden, (await sales.PutAsJsonAsync($"/api/quotes/{theirs}/decision", new { status = "approved" })).StatusCode);
+    }
+}
+
+public class OneLaptopTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "laptop-" + Guid.NewGuid().ToString("N"));
+    private readonly string _data, _web, _backups;
+
+    public OneLaptopTests()
+    {
+        _data = Path.Combine(_root, "Data"); _web = Path.Combine(_root, "wwwroot"); _backups = Path.Combine(_root, "Backups");
+        Directory.CreateDirectory(_web);
+        File.WriteAllText(Path.Combine(_web, "index.html"), "<html><body>portal</body></html>");
+    }
+
+    private ApiFactory Laptop() => new()
+    {
+        EnvName = "Production",
+        Extra = new()
+        {
+            ["App:DesktopMode"] = "true", ["App:DataFolder"] = _data, ["App:WebFolder"] = _web, ["App:BackupFolder"] = _backups
+        }
+    };
+
+    public void Dispose() { try { Directory.Delete(_root, true); } catch { } }
+
+    [Fact]
+    public async Task First_run_creates_the_owners_account_in_the_browser_and_then_closes_sign_up()
+    {
+        using var f = Laptop();
+        var c = f.CreateClient();
+
+        // no password was typed anywhere, no demo accounts, a private key and a recovery file were created
+        Assert.True(File.Exists(Path.Combine(_data, "secret.key")));
+        var recovery = File.ReadAllText(Path.Combine(_data, "admin-recovery.txt"));
+        Assert.Contains("admin@local", recovery);
+
+        var open = await (await c.GetAsync("/api/public-settings")).Json();
+        Assert.True(open.GetProperty("allowSelfSignup").GetBoolean());
+        Assert.True(open.GetProperty("selfApproval").GetBoolean());
+        Assert.Equal(HttpStatusCode.Unauthorized, (await c.PostAsJsonAsync("/auth/login", new { email = "sales@shivaanalyticals.com", password = "password123" })).StatusCode);
+
+        Assert.Equal(HttpStatusCode.Created, (await c.PostAsJsonAsync("/auth/register", new { firstName = "Dad", lastName = "Owner", email = "dad@example.com", password = "my-long-password", role = "sales" })).StatusCode);
+        var closed = await (await c.GetAsync("/api/public-settings")).Json();
+        Assert.False(closed.GetProperty("allowSelfSignup").GetBoolean());
+        Assert.Equal(HttpStatusCode.Forbidden, (await c.PostAsJsonAsync("/auth/register", new { firstName = "X", lastName = "Y", email = "x@example.com", password = "another-password", role = "sales" })).StatusCode);
+
+        // he can make a quote and approve it himself
+        var dad = await f.SignedIn("dad@example.com", "my-long-password");
+        var id = (await (await dad.PostAsJsonAsync("/api/quotes", Http.Quote("pending"))).Json()).GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.OK, (await dad.PutAsJsonAsync($"/api/quotes/{id}/decision", new { status = "approved" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await f.SignedIn("admin@local", recovery.Split("Password: ")[1].Split('\n')[0].Trim())).GetAsync("/api/admin/users").Result.StatusCode);
+    }
+
+    [Fact]
+    public async Task The_website_is_served_by_the_same_program()
+    {
+        using var f = Laptop();
+        var c = f.CreateClient();
+        Assert.Contains("portal", await c.GetStringAsync("/"));
+        Assert.Contains("portal", await c.GetStringAsync("/login"));                       // a page the website handles itself
+        Assert.Equal(HttpStatusCode.Unauthorized, (await c.GetAsync("/api/quotes")).StatusCode);  // the API is not swallowed by the website
+    }
+
+    [Fact]
+    public async Task Data_survives_a_restart_and_a_backup_is_written()
+    {
+        string quoteId;
+        using (var f = Laptop())
+        {
+            var c = f.CreateClient();
+            await c.PostAsJsonAsync("/auth/register", new { firstName = "Dad", lastName = "Owner", email = "dad@example.com", password = "my-long-password", role = "sales" });
+            var dad = await f.SignedIn("dad@example.com", "my-long-password");
+            quoteId = (await (await dad.PostAsJsonAsync("/api/quotes", Http.Quote("pending"))).Json()).GetProperty("id").GetString()!;
+            await Task.Delay(1500);   // the background job writes today's backup shortly after start
+        }
+
+        Assert.True(File.Exists(BackupService.FileFor(_backups, DateTime.Now)), "today's backup should exist");
+
+        using var again = Laptop();
+        var dad2 = await again.SignedIn("dad@example.com", "my-long-password");
+        var quotes = await (await dad2.GetAsync("/api/quotes")).Json();
+        Assert.Contains(quotes.EnumerateArray(), q => q.GetProperty("id").GetString() == quoteId);
     }
 }

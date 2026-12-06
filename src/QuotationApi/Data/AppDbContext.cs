@@ -6,6 +6,7 @@ namespace QuotationApi.Data;
 public class AppDbContext : DbContext
 {
     public AppDbContext(DbContextOptions<AppDbContext> options) : base(options) { }
+    protected AppDbContext(DbContextOptions options) : base(options) { }
 
     public DbSet<Quotation> Quotations => Set<Quotation>();
     public DbSet<QuotationItem> Items => Set<QuotationItem>();

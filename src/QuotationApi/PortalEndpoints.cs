@@ -29,6 +29,7 @@ public static class PortalEndpoints
     static readonly string[] QuoteStatuses = { "draft", "pending", "approved", "rejected", "completed", "revised" };
     // Approving or rejecting a quotation is a management decision, not something its author can do.
     static readonly string[] SalesQuoteStatuses = { "draft", "pending", "revised", "completed" };
+    static readonly string[] SelfApprovalStatuses = { "draft", "pending", "revised", "completed", "approved", "rejected" };
 
     // ---- helpers ----
     public static string EmailOf(ClaimsPrincipal u) => u.Identity!.Name!;
@@ -278,13 +279,14 @@ public static class PortalEndpoints
             return Json(await q.OrderByDescending(x => x.CreatedAt).Select(x => x.Json).ToListAsync());
         });
 
-        g.MapPost("/", async (JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        g.MapPost("/", async (JsonObject body, ClaimsPrincipal u, AppDbContext db, SettingsService settings) =>
         {
             if (PrepareQuote(body) is { } err) return Bad(err);
+            var allowedStatuses = await settings.GetBool(SettingsService.SelfApproval, false) ? SelfApprovalStatuses : SalesQuoteStatuses;
             var dept = Str(body, "department") ?? "";
             if (!(await ActiveDepartments(db)).Contains(dept)) return Bad("Choose an active department first.");
             var status = Str(body, "status") ?? "draft";
-            if (!SalesQuoteStatuses.Contains(status)) return Bad("A new quote must start as draft or pending.");
+            if (!allowedStatuses.Contains(status)) return Bad("A new quote must start as draft or pending.");
 
             var now = DateTime.UtcNow;
             body["status"] = status;
@@ -315,7 +317,7 @@ public static class PortalEndpoints
             }
         }).RequireAuthorization(p => p.RequireRole("Sales"));
 
-        g.MapPut("/{id}", async (string id, JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        g.MapPut("/{id}", async (string id, JsonObject body, ClaimsPrincipal u, AppDbContext db, SettingsService settings) =>
         {
             var row = await db.PortalQuotes.FindAsync(id);
             if (row is null) return Results.NotFound();
@@ -324,7 +326,8 @@ public static class PortalEndpoints
 
             var old = JsonNode.Parse(row.Json)!.AsObject();
             var status = Str(body, "status") ?? row.Status;
-            if (status != row.Status && !SalesQuoteStatuses.Contains(status)) return Bad("Only management can approve or reject a quote.");
+            var selfApproval = await settings.GetBool(SettingsService.SelfApproval, false);
+            if (status != row.Status && !(selfApproval ? SelfApprovalStatuses : SalesQuoteStatuses).Contains(status)) return Bad("Only management can approve or reject a quote.");
             if (status != row.Status && !QuoteStatuses.Contains(status)) return Bad("Unknown status.");
 
             var now = DateTime.UtcNow;
@@ -594,13 +597,17 @@ public static class PortalEndpoints
         var mgmt = app.MapGroup("/api/management").RequireAuthorization(p => p.RequireRole("Management", "Admin"));
 
         // Approve or reject a quotation submitted by sales
-        app.MapPut("/api/quotes/{id}/decision", async (string id, JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        app.MapPut("/api/quotes/{id}/decision", async (string id, JsonObject body, ClaimsPrincipal u, AppDbContext db, SettingsService settings) =>
         {
             var row = await db.PortalQuotes.FindAsync(id);
             if (row is null) return Results.NotFound();
+            // Management and admins decide on anyone's quote; a salesperson only on their own, and only when the business allows it
+            var selfApproval = RoleOf(u) == "sales" && row.OwnerEmail == EmailOf(u) && await settings.GetBool(SettingsService.SelfApproval, false);
+            if (RoleOf(u) is not ("management" or "admin") && !selfApproval) return Results.StatusCode(403);
             var decision = Str(body, "status") ?? "";
             if (decision is not ("approved" or "rejected")) return Bad("Decision must be approved or rejected.");
-            if (row.Status is not ("pending" or "revised")) return Bad("Only quotations waiting for approval can be decided.");
+            var decidable = selfApproval ? new[] { "draft", "pending", "revised" } : new[] { "pending", "revised" };
+            if (!decidable.Contains(row.Status)) return Bad("Only quotations waiting for approval can be decided.");
 
             var now = DateTime.UtcNow;
             var json = JsonNode.Parse(row.Json)!.AsObject();
@@ -613,7 +620,7 @@ public static class PortalEndpoints
             Audit(db, EmailOf(u), $"Quote {decision}", "Management", $"{id} for {row.CustomerName}");
             await db.SaveChangesAsync();
             return Results.Content(row.Json, "application/json");
-        }).RequireAuthorization(p => p.RequireRole("Management", "Admin"));
+        }).RequireAuthorization();
 
         mgmt.MapGet("/overview", async (AppDbContext db, SettingsService settings, string? department) =>
         {

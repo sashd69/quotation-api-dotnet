@@ -6,7 +6,7 @@ namespace QuotationApi.Data;
 /// <summary>Starting data: departments, settings, the test catalogue and (only when allowed) the first accounts.</summary>
 public static class SeedData
 {
-    public static void Run(AppDbContext db, IConfiguration config, bool development, string contentRoot, ILogger logger)
+    public static void Run(AppDbContext db, IConfiguration config, bool development, bool desktop, string dataFolder, ILogger logger)
     {
         if (!db.Departments.Any())
         {
@@ -16,6 +16,9 @@ public static class SeedData
 
         var existing = db.AppSettings.Select(s => s.Key).ToHashSet();
         var missing = SettingsService.Defaults().Where(s => !existing.Contains(s.Key)).ToList();
+        // A business run by one person: they approve their own quotations
+        if (config.GetValue("Seed:SelfApproval", desktop))
+            foreach (var s in missing.Where(s => s.Key == SettingsService.SelfApproval)) s.Value = "true";
         if (missing.Count > 0) { db.AppSettings.AddRange(missing); db.SaveChanges(); }
 
         if (!db.LabTests.Any())
@@ -36,6 +39,29 @@ public static class SeedData
         }
 
         if (db.Users.Any()) return;
+
+        if (desktop)
+        {
+            // The owner creates their own account in the browser on first use. This extra administrator is only
+            // for emergencies (forgotten password); its password is written once to a file in the Data folder.
+            var recoveryPassword = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)).Replace('/', 'x').Replace('+', 'y').TrimEnd('=');
+            db.Users.Add(new AppUser
+            {
+                Email = "admin@local", FirstName = "Recovery", LastName = "Administrator", Role = "admin",
+                PasswordHash = PasswordHasher.Hash(recoveryPassword)
+            });
+            db.SaveChanges();
+            File.WriteAllLines(Path.Combine(dataFolder, "admin-recovery.txt"), new[]
+            {
+                "Emergency administrator login (use only if you forget your own password)",
+                "",
+                "Email:    admin@local",
+                $"Password: {recoveryPassword}",
+                "",
+                "Keep this file private."
+            });
+            return;
+        }
 
         // Demo accounts (password123) only while developing, or when explicitly switched on for a public demo.
         if (config.GetValue("Seed:DemoUsers", development))
