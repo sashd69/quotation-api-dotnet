@@ -27,6 +27,7 @@ Get a token via `POST /auth/token` (demo endpoint) with role `Sales`, `Support` 
 ## Sales portal backend (SQL Server)
 The React sales portal can use this API as its database layer.
 - `POST /auth/login` checks email and password against the `Users` table (PBKDF2-hashed; four demo accounts are seeded).
+- `POST /auth/register` creates an account (name, valid email, 8+ character password, role Sales or Support; duplicate emails are rejected).
 - `GET/PUT /api/portal/contacts` and `/api/portal/quotes` load and save the signed-in user's records (JWT required).
 - Tables: `Users`, `PortalContacts`, `PortalQuotes` (key columns plus the full record as JSON).
 

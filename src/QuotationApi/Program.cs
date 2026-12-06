@@ -177,6 +177,31 @@ app.MapPost("/auth/login", async (LoginRequest req, AppDbContext db) =>
     });
 });
 
+// Self-service sign-up. Only Sales and Support can be chosen; Management and Admin accounts are created by an administrator.
+app.MapPost("/auth/register", async (RegisterRequest req, AppDbContext db) =>
+{
+    var first = (req.FirstName ?? "").Trim();
+    var last = (req.LastName ?? "").Trim();
+    var email = (req.Email ?? "").Trim().ToLowerInvariant();
+    var role = (req.Role ?? "").Trim().ToLowerInvariant();
+
+    if (first.Length is 0 or > 100 || last.Length is 0 or > 100) return Results.BadRequest(new { error = "First and last name are required." });
+    if (!System.Net.Mail.MailAddress.TryCreate(email, out var parsed) || parsed.Address != email || email.Length > 200)
+        return Results.BadRequest(new { error = "Enter a valid email address." });
+    if ((req.Password ?? "").Length < 8) return Results.BadRequest(new { error = "Password must be at least 8 characters." });
+    if (role is not ("sales" or "support")) return Results.BadRequest(new { error = "Role must be Sales or Support." });
+    if (await db.Users.AnyAsync(u => u.Email == email)) return Results.Conflict(new { error = "An account with this email already exists." });
+
+    db.Users.Add(new AppUser
+    {
+        Email = email, FirstName = first, LastName = last, Role = role,
+        PasswordHash = PasswordHasher.Hash(req.Password!)
+    });
+    try { await db.SaveChangesAsync(); }
+    catch (DbUpdateException) { return Results.Conflict(new { error = "An account with this email already exists." }); }
+    return Results.Created("/auth/login", new { email, role });
+});
+
 // ---- Sales portal: contacts and quotations ----
 // GET returns the signed-in user's records; PUT replaces that user's whole list in one transaction.
 static string JsonArray(IEnumerable<string> items) => "[" + string.Join(",", items) + "]";
