@@ -148,15 +148,6 @@ using (var scope = app.Services.CreateScope())
 }
 
 app.UseForwardedHeaders();
-app.UseCors();
-app.UseRateLimiter();
-app.Use(async (ctx, next) =>
-{
-    ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    ctx.Response.Headers["X-Frame-Options"] = "DENY";
-    ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
-    await next();
-});
 
 // The one-laptop version serves the website itself, so there is a single thing to start
 var serveSite = desktop && Directory.Exists(webFolder);
@@ -166,6 +157,19 @@ if (serveSite)
     app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = siteFiles });
     app.UseStaticFiles(new StaticFileOptions { FileProvider = siteFiles });
 }
+
+// Static files must come before routing, otherwise the catch-all page route would shadow real files
+app.UseRouting();
+
+app.UseCors();
+app.UseRateLimiter();
+app.Use(async (ctx, next) =>
+{
+    ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    ctx.Response.Headers["X-Frame-Options"] = "DENY";
+    ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+    await next();
+});
 
 if (isDev || app.Configuration.GetValue("Swagger:Enabled", false))
 {

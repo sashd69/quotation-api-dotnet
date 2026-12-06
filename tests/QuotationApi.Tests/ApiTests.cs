@@ -372,6 +372,8 @@ public class OneLaptopTests : IDisposable
         _data = Path.Combine(_root, "Data"); _web = Path.Combine(_root, "wwwroot"); _backups = Path.Combine(_root, "Backups");
         Directory.CreateDirectory(_web);
         File.WriteAllText(Path.Combine(_web, "index.html"), "<html><body>portal</body></html>");
+        Directory.CreateDirectory(Path.Combine(_web, "assets"));
+        File.WriteAllText(Path.Combine(_web, "assets", "app.js"), "console.log('portal script');");
     }
 
     private ApiFactory Laptop() => new()
@@ -420,6 +422,9 @@ public class OneLaptopTests : IDisposable
         var c = f.CreateClient();
         Assert.Contains("portal", await c.GetStringAsync("/"));
         Assert.Contains("portal", await c.GetStringAsync("/login"));                       // a page the website handles itself
+        var script = await c.GetAsync("/assets/app.js");                                    // a real file must be served as itself, not as the page
+        Assert.Contains("portal script", await script.Content.ReadAsStringAsync());
+        Assert.Contains("javascript", script.Content.Headers.ContentType?.MediaType);
         Assert.Equal(HttpStatusCode.Unauthorized, (await c.GetAsync("/api/quotes")).StatusCode);  // the API is not swallowed by the website
     }
 
