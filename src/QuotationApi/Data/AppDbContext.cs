@@ -17,6 +17,7 @@ public class AppDbContext : DbContext
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
     public DbSet<PortalComplaint> PortalComplaints => Set<PortalComplaint>();
     public DbSet<PortalSample> PortalSamples => Set<PortalSample>();
+    public DbSet<SalesTargetRow> SalesTargets => Set<SalesTargetRow>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -40,6 +41,8 @@ public class AppDbContext : DbContext
         b.Entity<PortalComplaint>().HasKey(c => c.Id);
         b.Entity<PortalComplaint>().HasIndex(c => c.Status);
         b.Entity<PortalSample>().HasKey(s => s.Id);
+        b.Entity<SalesTargetRow>().HasIndex(t => new { t.EmployeeEmail, t.Year }).IsUnique();
+        b.Entity<SalesTargetRow>().Property(t => t.AnnualTarget).HasPrecision(18, 2);
         b.Entity<PortalSample>().HasIndex(s => s.QuoteId);
     }
 }

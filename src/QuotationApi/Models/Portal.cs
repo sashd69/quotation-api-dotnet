@@ -80,6 +80,19 @@ public class PortalSample
     public string Json { get; set; } = "{}";
 }
 
+public class SalesTargetRow
+{
+    public int Id { get; set; }
+    public string EmployeeEmail { get; set; } = "";
+    public int Year { get; set; }
+    public decimal AnnualTarget { get; set; }
+    public string Notes { get; set; } = "";
+    public string CreatedBy { get; set; } = "";
+    public string PersonalTargets { get; set; } = "{}";   // month number -> amount the employee set for themselves
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
 public class AuditLog
 {
     public int Id { get; set; }
@@ -91,5 +104,6 @@ public class AuditLog
     public bool Success { get; set; } = true;
 }
 
+public record AdminUserRequest(string? FirstName, string? LastName, string? Email, string? Password, string? Role, string? Department, bool? IsActive);
 public record LoginRequest(string Email, string Password);
 public record RegisterRequest(string FirstName, string LastName, string Email, string Password, string Role);

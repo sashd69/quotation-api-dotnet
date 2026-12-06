@@ -25,13 +25,29 @@ Get a token via `POST /auth/token` (demo endpoint) with role `Sales`, `Support` 
 `ConnectionStrings__Default="Server=...;Database=Quotes;Trusted_Connection=True;TrustServerCertificate=True"`
 
 ## Sales portal backend (SQL Server)
-The React sales portal can use this API as its database layer.
-- `POST /auth/login` checks email and password against the `Users` table (PBKDF2-hashed; four demo accounts are seeded).
-- `POST /auth/register` creates an account (name, valid email, 8+ character password, role Sales or Support; duplicate emails are rejected).
-- `GET/PUT /api/portal/contacts` and `/api/portal/quotes` load and save the signed-in user's records (JWT required).
-- Tables: `Users`, `PortalContacts`, `PortalQuotes` (key columns plus the full record as JSON).
+The React sales portal (`shiva-analyticals-qms`) uses this API as its only data source when `VITE_API_URL` is set.
 
-Run it with `./run-sqlserver.ps1`, then start the portal with `VITE_API_URL=http://localhost:5099`.
+| Area | Endpoints |
+|---|---|
+| Accounts | `POST /auth/register` (Sales or Support), `POST /auth/login` |
+| Contacts | `GET/POST /api/contacts`, `PUT/DELETE /api/contacts/{id}` (Sales, own records) |
+| Quotations | `GET/POST /api/quotes`, `PUT/DELETE /api/quotes/{id}`, `POST /api/quotes/{id}/duplicate`, `PUT /api/quotes/{id}/decision` (Management approves or rejects) |
+| Reference data | `GET /api/tests` (laboratory test catalogue), `GET /api/departments` |
+| Sales statistics | `GET /api/sales/metrics?period=` |
+| Support | `/api/samples`, `/api/complaints` (tickets with status history), `GET /api/support/stats` |
+| Management | `GET /api/management/overview` (departments, employees, workload, forecast), `/api/targets`, `GET /api/management/sales-staff` |
+| Admin | `/api/admin/users`, `GET /api/admin/audit`, `GET /api/admin/overview` |
+
+How it behaves like a real backend:
+- The server creates ids (quote numbers `Q-2026-0001`, tickets `TKT-2026-0001`), timestamps and status history.
+- Quotation totals, GST and amount in words are recalculated on the server; the client cannot set them.
+- Every endpoint checks the JWT role: only Sales create quotes, only Management approves them, only Admin manages users.
+- Sales see only their own contacts and quotes; Support, Management and Admin see all.
+- Passwords are PBKDF2-hashed. Important actions are written to an audit log.
+- Dashboard and analytics figures are calculated from saved data (nothing is hard-coded).
+
+Run it with `./run-sqlserver.ps1` (SQL Server Express, database `ShivaPortal`), then start the portal with `VITE_API_URL=http://localhost:5099`.
+The schema is created with `EnsureCreated`, so after a model change drop the `ShivaPortal` database and start again. Migrations would be the next step.
 
 ## Notes
 - `/auth/token` is a demo shortcut; a real deployment would use an identity provider.

@@ -52,6 +52,9 @@ public static class PortalEndpoints
         MapReference(app);
         MapMetrics(app);
         MapSupport(app);
+        MapManagement(app);
+        MapAdmin(app);
+        MapTargets(app);
     }
 
     // ---------------------------------------------------------------- contacts
@@ -567,6 +570,390 @@ public static class PortalEndpoints
                 resolvedComplaints = cs.Count(c => c.Status is "resolved" or "closed")
             });
         }).RequireAuthorization(p => p.RequireRole(staff));
+    }
+
+    // ---------------------------------------------------------------- management
+    static string ResourceAdvice(int utilization) =>
+        utilization >= 100 ? "Over capacity - add resources or redistribute work"
+        : utilization >= 90 ? "Near capacity - plan for expansion"
+        : utilization >= 70 ? "Good balance - monitor trends"
+        : "Under-utilized - redistribute workload";
+
+    static void MapManagement(WebApplication app)
+    {
+        var mgmt = app.MapGroup("/api/management").RequireAuthorization(p => p.RequireRole("Management", "Admin"));
+
+        // Approve or reject a quotation submitted by sales
+        app.MapPut("/api/quotes/{id}/decision", async (string id, JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        {
+            var row = await db.PortalQuotes.FindAsync(id);
+            if (row is null) return Results.NotFound();
+            var decision = Str(body, "status") ?? "";
+            if (decision is not ("approved" or "rejected")) return Bad("Decision must be approved or rejected.");
+            if (row.Status is not ("pending" or "revised")) return Bad("Only quotations waiting for approval can be decided.");
+
+            var now = DateTime.UtcNow;
+            var json = JsonNode.Parse(row.Json)!.AsObject();
+            json["status"] = decision;
+            json["approver"] = FullName(u);
+            json["decisionNotes"] = Str(body, "notes") ?? "";
+            json["decidedAt"] = Iso(now);
+            json["updatedAt"] = Iso(now);
+            row.Status = decision; row.UpdatedAt = now; row.Json = json.ToJsonString();
+            Audit(db, EmailOf(u), $"Quote {decision}", "Management", $"{id} for {row.CustomerName}");
+            await db.SaveChangesAsync();
+            return Results.Content(row.Json, "application/json");
+        }).RequireAuthorization(p => p.RequireRole("Management", "Admin"));
+
+        mgmt.MapGet("/overview", async (AppDbContext db, string? department) =>
+        {
+            var now = DateTime.UtcNow;
+            var monthStart = new DateTime(now.Year, now.Month, 1);
+            var prevStart = monthStart.AddMonths(-1);
+            static bool IsRevenue(string s) => s is "approved" or "completed";
+
+            var contacts = await db.PortalContacts.AsNoTracking().Select(c => new { c.OwnerEmail, c.Department, c.Status, c.CreatedAt }).ToListAsync();
+            var quotes = await db.PortalQuotes.AsNoTracking().Select(q => new { q.OwnerEmail, q.Department, q.Status, q.FinalAmount, q.CreatedAt }).ToListAsync();
+            var complaints = await db.PortalComplaints.AsNoTracking().Select(c => new { c.Status, c.RelatedQuoteId }).ToListAsync();
+            var quoteDept = await db.PortalQuotes.AsNoTracking().ToDictionaryAsync(q => q.Id, q => q.Department);
+            var salesUsers = await db.Users.AsNoTracking().Where(u => u.Role == "sales" && u.IsActive).ToListAsync();
+            var supportCount = await db.Users.CountAsync(u => u.Role == "support" && u.IsActive);
+
+            double Conversion(int total, int won) => total == 0 ? 0 : Math.Round(won * 100.0 / total, 1);
+            double Approval(IEnumerable<string> statuses)
+            {
+                var decided = statuses.Where(s => s is "approved" or "completed" or "rejected").ToList();
+                return decided.Count == 0 ? 0 : Math.Round(decided.Count(IsRevenue) * 100.0 / decided.Count, 1);
+            }
+            double Growth(decimal cur, decimal prev) => prev == 0 ? 0 : (double)Math.Round((cur - prev) / prev * 100, 1);
+
+            var inScopeQuotes = string.IsNullOrWhiteSpace(department) ? quotes : quotes.Where(q => q.Department == department).ToList();
+            var inScopeContacts = string.IsNullOrWhiteSpace(department) ? contacts : contacts.Where(c => c.Department == department).ToList();
+
+            var departments = Departments.Select(d =>
+            {
+                var qs = quotes.Where(q => q.Department == d).ToList();
+                var cs = contacts.Where(c => c.Department == d).ToList();
+                var staff = qs.Select(q => q.OwnerEmail).Concat(cs.Select(c => c.OwnerEmail)).Distinct().Count();
+                return new
+                {
+                    department = d,
+                    totalEmployees = staff,
+                    totalQuotes = qs.Count,
+                    totalRevenue = qs.Where(q => IsRevenue(q.Status)).Sum(q => q.FinalAmount),
+                    averageConversionRate = Conversion(cs.Count, cs.Count(c => c.Status == "closed_won")),
+                    efficiency = Approval(qs.Select(q => q.Status)),
+                    growth = Growth(
+                        qs.Where(q => IsRevenue(q.Status) && q.CreatedAt >= monthStart).Sum(q => q.FinalAmount),
+                        qs.Where(q => IsRevenue(q.Status) && q.CreatedAt >= prevStart && q.CreatedAt < monthStart).Sum(q => q.FinalAmount))
+                };
+            }).ToList();
+
+            var employees = salesUsers.Select(u =>
+            {
+                var qs = inScopeQuotes.Where(q => q.OwnerEmail == u.Email).ToList();
+                var cs = inScopeContacts.Where(c => c.OwnerEmail == u.Email).ToList();
+                var revenueQs = qs.Where(q => IsRevenue(q.Status)).ToList();
+                var cur = revenueQs.Where(q => q.CreatedAt >= monthStart).Sum(q => q.FinalAmount);
+                var prev = revenueQs.Where(q => q.CreatedAt >= prevStart && q.CreatedAt < monthStart).Sum(q => q.FinalAmount);
+                var mainDept = qs.Select(q => q.Department).Concat(cs.Select(c => c.Department)).GroupBy(d => d)
+                    .OrderByDescending(g => g.Count()).Select(g => g.Key).FirstOrDefault() ?? u.Department;
+                return new
+                {
+                    id = u.Id.ToString(), name = $"{u.FirstName} {u.LastName}", email = u.Email, department = mainDept, role = "Sales",
+                    quotesCreated = qs.Count, quotesApproved = revenueQs.Count,
+                    conversionRate = Conversion(cs.Count, cs.Count(c => c.Status == "closed_won")),
+                    revenue = revenueQs.Sum(q => q.FinalAmount),
+                    averageQuoteValue = revenueQs.Count == 0 ? 0 : Math.Round(revenueQs.Sum(q => q.FinalAmount) / revenueQs.Count, 2),
+                    efficiency = Approval(qs.Select(q => q.Status)),
+                    trend = cur > prev ? "up" : cur < prev ? "down" : "stable"
+                };
+            })
+            .Where(e => string.IsNullOrWhiteSpace(department) || e.quotesCreated > 0 || inScopeContacts.Any(c => c.OwnerEmail == e.email))
+            .OrderByDescending(e => e.revenue).ThenByDescending(e => e.quotesCreated)
+            .Select((e, i) => new { e.id, e.name, e.email, e.department, e.role, e.quotesCreated, e.quotesApproved, e.conversionRate,
+                e.revenue, e.averageQuoteValue, e.efficiency, ranking = i + 1, e.trend })
+            .ToList();
+
+            var resources = Departments.Select(d =>
+            {
+                var open = quotes.Count(q => q.Department == d && q.Status is "draft" or "pending" or "revised")
+                         + complaints.Count(c => c.Status is "open" or "in_progress" && quoteDept.TryGetValue(c.RelatedQuoteId ?? "", out var cd) && cd == d);
+                var team = Math.Max(1, departments.First(x => x.department == d).totalEmployees + (supportCount > 0 ? 1 : 0));
+                var capacity = team * 10;   // each team member is assumed to handle about 10 open items at a time
+                var utilization = (int)Math.Round(open * 100.0 / capacity);
+                return new { department = d, currentWorkload = open, capacity, utilization, recommendedAction = ResourceAdvice(utilization) };
+            }).ToList();
+
+            // Revenue history and a straight-line projection for the next three months
+            var history = Enumerable.Range(0, 6).Select(i => monthStart.AddMonths(i - 5)).Select(m => new
+            {
+                month = m.ToString("MMM yyyy", CultureInfo.InvariantCulture),
+                revenue = inScopeQuotes.Where(q => IsRevenue(q.Status) && q.CreatedAt >= m && q.CreatedAt < m.AddMonths(1)).Sum(q => q.FinalAmount)
+            }).ToList();
+            var ys = history.Select(h => (double)h.revenue).ToArray();
+            var xs = Enumerable.Range(0, ys.Length).Select(i => (double)i).ToArray();
+            var xMean = xs.Average(); var yMean = ys.Average();
+            var denom = xs.Sum(x => (x - xMean) * (x - xMean));
+            var slope = denom == 0 ? 0 : xs.Zip(ys, (x, y) => (x - xMean) * (y - yMean)).Sum() / denom;
+            var projection = Enumerable.Range(1, 3).Select(i => new
+            {
+                month = monthStart.AddMonths(i).ToString("MMM yyyy", CultureInfo.InvariantCulture),
+                revenue = Math.Max(0, Math.Round((decimal)(yMean + slope * (xs.Length - 1 + i - xMean)), 2))
+            }).ToList();
+
+            return Results.Ok(new
+            {
+                departments, employees, resources,
+                forecast = new { history, projection, hasData = ys.Any(y => y > 0) },
+                pendingApprovals = inScopeQuotes.Count(q => q.Status is "pending" or "revised")
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------- sales targets
+    /// <summary>Monthly targets with achieved amounts worked out from the employee's approved quotations.</summary>
+    static object BuildTarget(SalesTargetRow t, AppUser? user, IEnumerable<(DateTime At, decimal Amount)> revenue)
+    {
+        var now = DateTime.UtcNow;
+        var personal = JsonNode.Parse(string.IsNullOrWhiteSpace(t.PersonalTargets) ? "{}" : t.PersonalTargets)!.AsObject();
+        var baseTarget = (long)Math.Round(t.AnnualTarget / 12m, MidpointRounding.AwayFromZero);
+        var actual = Enumerable.Range(1, 12).ToDictionary(m => m, m => revenue.Where(r => r.At.Year == t.Year && r.At.Month == m).Sum(r => r.Amount));
+        bool IsPast(int m) => t.Year < now.Year || (t.Year == now.Year && m < now.Month);
+        var shortfallSoFar = Enumerable.Range(1, 12).Where(IsPast).Sum(m => Math.Max(0, baseTarget - actual[m]));
+        var remaining = Enumerable.Range(1, 12).Count(m => !IsPast(m));
+
+        var months = Enumerable.Range(1, 12).Select(m =>
+        {
+            var target = IsPast(m) || remaining == 0 ? baseTarget : baseTarget + (long)Math.Round(shortfallSoFar / remaining, MidpointRounding.AwayFromZero);
+            var started = t.Year < now.Year || (t.Year == now.Year && m <= now.Month);
+            var got = started ? actual[m] : 0;
+            return new
+            {
+                month = m,
+                targetAmount = target,
+                adjustedAmount = target != baseTarget ? (long?)target : null,
+                actualAmount = got,
+                shortfall = started ? Math.Max(0, target - got) : 0,
+                personalTarget = personal[m.ToString()] is JsonValue v && v.TryGetValue<decimal>(out var p) ? (decimal?)p : null,
+                isAdjusted = target != baseTarget,
+                achievementPercentage = started && target > 0 ? (int)Math.Min(100, Math.Round(got / target * 100)) : 0
+            };
+        }).ToList();
+
+        return new
+        {
+            id = t.Id.ToString(),
+            employeeId = user?.Id.ToString() ?? "",
+            employeeName = user is null ? t.EmployeeEmail : $"{user.FirstName} {user.LastName}",
+            year = t.Year, annualTarget = t.AnnualTarget, monthlyTargets = months, notes = t.Notes,
+            createdBy = t.CreatedBy, createdAt = Iso(t.CreatedAt), updatedAt = Iso(t.UpdatedAt)
+        };
+    }
+
+    static void MapTargets(WebApplication app)
+    {
+        app.MapGet("/api/management/sales-staff", async (AppDbContext db) =>
+            Results.Ok((await db.Users.AsNoTracking().Where(u => u.Role == "sales" && u.IsActive).OrderBy(u => u.FirstName).ToListAsync())
+                .Select(u => new { id = u.Id.ToString(), name = $"{u.FirstName} {u.LastName}", email = u.Email, department = u.Department })))
+            .RequireAuthorization(p => p.RequireRole("Management", "Admin"));
+
+        var g = app.MapGroup("/api/targets").RequireAuthorization();
+
+        async Task<List<object>> Build(AppDbContext db, List<SalesTargetRow> rows)
+        {
+            var emails = rows.Select(r => r.EmployeeEmail).Distinct().ToList();
+            var users = await db.Users.AsNoTracking().Where(u => emails.Contains(u.Email)).ToDictionaryAsync(u => u.Email);
+            var quotes = await db.PortalQuotes.AsNoTracking()
+                .Where(q => emails.Contains(q.OwnerEmail) && (q.Status == "approved" || q.Status == "completed"))
+                .Select(q => new { q.OwnerEmail, q.CreatedAt, q.FinalAmount }).ToListAsync();
+            return rows.Select(r => BuildTarget(r, users.GetValueOrDefault(r.EmployeeEmail),
+                quotes.Where(q => q.OwnerEmail == r.EmployeeEmail).Select(q => (q.CreatedAt, q.FinalAmount)))).ToList();
+        }
+
+        g.MapGet("/", async (ClaimsPrincipal u, AppDbContext db, int? year) =>
+        {
+            var q = db.SalesTargets.AsNoTracking().AsQueryable();
+            if (RoleOf(u) == "sales") { var me = EmailOf(u); q = q.Where(t => t.EmployeeEmail == me); }
+            else if (RoleOf(u) is not ("management" or "admin")) return Results.StatusCode(403);
+            if (year is { } y) q = q.Where(t => t.Year == y);
+            return Results.Ok(await Build(db, await q.OrderBy(t => t.Year).ToListAsync()));
+        });
+
+        g.MapPost("/", async (JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        {
+            var email = (Str(body, "employeeEmail") ?? "").ToLowerInvariant();
+            var emp = await db.Users.FirstOrDefaultAsync(x => x.Email == email && x.Role == "sales");
+            if (emp is null) return Bad("Choose a sales employee.");
+            var year = (int)Num(body, "year");
+            var annual = Num(body, "annualTarget");
+            if (year is < 2020 or > 2035) return Bad("Year must be between 2020 and 2035.");
+            if (annual <= 0) return Bad("Annual target must be greater than zero.");
+            if (await db.SalesTargets.AnyAsync(t => t.EmployeeEmail == email && t.Year == year))
+                return Results.Conflict(new { error = "This employee already has a target for that year." });
+            var row = new SalesTargetRow { EmployeeEmail = email, Year = year, AnnualTarget = annual, Notes = Cut(Str(body, "notes"), 500), CreatedBy = FullName(u) };
+            db.SalesTargets.Add(row);
+            Audit(db, EmailOf(u), "Target set", "Management", $"{emp.FirstName} {emp.LastName} {year}: {annual:N0}");
+            await db.SaveChangesAsync();
+            return Results.Json((await Build(db, new List<SalesTargetRow> { row }))[0], statusCode: 201);
+        }).RequireAuthorization(p => p.RequireRole("Management", "Admin"));
+
+        g.MapPut("/{id:int}", async (int id, JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        {
+            var row = await db.SalesTargets.FindAsync(id);
+            if (row is null) return Results.NotFound();
+            var annual = Num(body, "annualTarget");
+            if (annual <= 0) return Bad("Annual target must be greater than zero.");
+            row.AnnualTarget = annual;
+            row.Notes = Cut(Str(body, "notes"), 500);
+            row.UpdatedAt = DateTime.UtcNow;
+            Audit(db, EmailOf(u), "Target updated", "Management", $"{row.EmployeeEmail} {row.Year}: {annual:N0}");
+            await db.SaveChangesAsync();
+            return Results.Ok((await Build(db, new List<SalesTargetRow> { row }))[0]);
+        }).RequireAuthorization(p => p.RequireRole("Management", "Admin"));
+
+        g.MapDelete("/{id:int}", async (int id, ClaimsPrincipal u, AppDbContext db) =>
+        {
+            var row = await db.SalesTargets.FindAsync(id);
+            if (row is null) return Results.NotFound();
+            db.SalesTargets.Remove(row);
+            Audit(db, EmailOf(u), "Target deleted", "Management", $"{row.EmployeeEmail} {row.Year}");
+            await db.SaveChangesAsync();
+            return Results.NoContent();
+        }).RequireAuthorization(p => p.RequireRole("Management", "Admin"));
+
+        // A salesperson can aim higher than the target management set, never lower
+        g.MapPut("/{id:int}/personal", async (int id, JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        {
+            var row = await db.SalesTargets.FindAsync(id);
+            if (row is null) return Results.NotFound();
+            if (row.EmployeeEmail != EmailOf(u)) return Results.StatusCode(403);
+            var month = (int)Num(body, "month");
+            var amount = Num(body, "amount");
+            if (month is < 1 or > 12) return Bad("Month must be between 1 and 12.");
+            var built = (await Build(db, new List<SalesTargetRow> { row }))[0];
+            var monthTarget = ((dynamic)built).monthlyTargets[month - 1].targetAmount;
+            if (amount < (decimal)monthTarget) return Bad($"Your personal target must be at least {(decimal)monthTarget:N0}.");
+            var personal = JsonNode.Parse(row.PersonalTargets)!.AsObject();
+            personal[month.ToString()] = amount;
+            row.PersonalTargets = personal.ToJsonString();
+            row.UpdatedAt = DateTime.UtcNow;
+            Audit(db, EmailOf(u), "Personal target set", "Sales", $"{row.Year}-{month:D2}: {amount:N0}");
+            await db.SaveChangesAsync();
+            return Results.Ok((await Build(db, new List<SalesTargetRow> { row }))[0]);
+        }).RequireAuthorization(p => p.RequireRole("Sales"));
+    }
+
+    // ---------------------------------------------------------------- administration
+    static readonly string[] AllRoles = { "sales", "support", "management", "admin" };
+
+    static object UserDto(AppUser u) => new
+    {
+        id = u.Id.ToString(), username = u.Email.Split('@')[0], email = u.Email, firstName = u.FirstName, lastName = u.LastName,
+        role = u.Role, department = u.Department, departmentId = u.DepartmentId, isActive = u.IsActive,
+        createdAt = Iso(u.CreatedAt), lastLogin = u.LastLoginAt is { } t ? Iso(t) : null
+    };
+
+    static void MapAdmin(WebApplication app)
+    {
+        var admin = app.MapGroup("/api/admin").RequireAuthorization(p => p.RequireRole("Admin"));
+
+        admin.MapGet("/users", async (AppDbContext db) =>
+            Results.Ok((await db.Users.AsNoTracking().OrderBy(u => u.Id).ToListAsync()).Select(UserDto)));
+
+        admin.MapPost("/users", async (AdminUserRequest req, ClaimsPrincipal u, AppDbContext db) =>
+        {
+            var email = (req.Email ?? "").Trim().ToLowerInvariant();
+            var role = (req.Role ?? "").Trim().ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(req.FirstName) || string.IsNullOrWhiteSpace(req.LastName)) return Bad("First and last name are required.");
+            if (!System.Net.Mail.MailAddress.TryCreate(email, out var parsed) || parsed.Address != email) return Bad("Enter a valid email address.");
+            if ((req.Password ?? "").Length < 8) return Bad("Password must be at least 8 characters.");
+            if (!AllRoles.Contains(role)) return Bad("Unknown role.");
+            if (await db.Users.AnyAsync(x => x.Email == email)) return Results.Conflict(new { error = "An account with this email already exists." });
+            var user = new AppUser
+            {
+                Email = email, FirstName = req.FirstName!.Trim(), LastName = req.LastName!.Trim(), Role = role,
+                Department = req.Department ?? "", PasswordHash = Services.PasswordHasher.Hash(req.Password!)
+            };
+            db.Users.Add(user);
+            Audit(db, EmailOf(u), "User created", "Administration", $"{email} as {role}");
+            await db.SaveChangesAsync();
+            return Results.Created($"/api/admin/users/{user.Id}", UserDto(user));
+        });
+
+        admin.MapPut("/users/{id:int}", async (int id, AdminUserRequest req, ClaimsPrincipal me, AppDbContext db) =>
+        {
+            var user = await db.Users.FindAsync(id);
+            if (user is null) return Results.NotFound();
+            var selfEdit = user.Email == EmailOf(me);
+            if (req.Role is not null)
+            {
+                var role = req.Role.Trim().ToLowerInvariant();
+                if (!AllRoles.Contains(role)) return Bad("Unknown role.");
+                if (selfEdit && role != "admin") return Bad("You cannot remove your own admin access.");
+                user.Role = role;
+            }
+            if (req.IsActive is { } active)
+            {
+                if (selfEdit && !active) return Bad("You cannot disable your own account.");
+                user.IsActive = active;
+            }
+            if (!string.IsNullOrWhiteSpace(req.FirstName)) user.FirstName = req.FirstName.Trim();
+            if (!string.IsNullOrWhiteSpace(req.LastName)) user.LastName = req.LastName.Trim();
+            if (req.Department is not null) user.Department = req.Department;
+            if (!string.IsNullOrEmpty(req.Password))
+            {
+                if (req.Password.Length < 8) return Bad("Password must be at least 8 characters.");
+                user.PasswordHash = Services.PasswordHasher.Hash(req.Password);
+            }
+            Audit(db, EmailOf(me), "User updated", "Administration", user.Email);
+            await db.SaveChangesAsync();
+            return Results.Ok(UserDto(user));
+        });
+
+        admin.MapDelete("/users/{id:int}", async (int id, ClaimsPrincipal me, AppDbContext db) =>
+        {
+            var user = await db.Users.FindAsync(id);
+            if (user is null) return Results.NotFound();
+            if (user.Email == EmailOf(me)) return Bad("You cannot delete your own account.");
+            if (await db.PortalContacts.AnyAsync(c => c.OwnerEmail == user.Email) || await db.PortalQuotes.AnyAsync(q => q.OwnerEmail == user.Email))
+                return Results.Conflict(new { error = "This user has contacts or quotations. Disable the account instead of deleting it." });
+            db.Users.Remove(user);
+            Audit(db, EmailOf(me), "User deleted", "Administration", user.Email);
+            await db.SaveChangesAsync();
+            return Results.NoContent();
+        });
+
+        admin.MapGet("/audit", async (AppDbContext db, int? limit) =>
+            Results.Ok((await db.AuditLogs.AsNoTracking().OrderByDescending(a => a.At).Take(Math.Clamp(limit ?? 200, 1, 1000)).ToListAsync())
+                .Select(a => new { id = a.Id.ToString(), userId = "", userEmail = a.UserEmail, action = a.Action, module = a.Module,
+                    details = a.Details, ipAddress = "", userAgent = "", timestamp = Iso(a.At), success = a.Success })));
+
+        admin.MapGet("/overview", async (AppDbContext db) =>
+        {
+            var users = await db.Users.AsNoTracking().Select(u => new { u.Role, u.IsActive, u.CreatedAt }).ToListAsync();
+            var quotes = await db.PortalQuotes.AsNoTracking().Select(q => new { q.Department, q.Status, q.FinalAmount, q.OwnerEmail }).ToListAsync();
+            var owners = await db.PortalContacts.AsNoTracking().Select(c => new { c.Department, c.OwnerEmail }).ToListAsync();
+            var recent = await db.AuditLogs.AsNoTracking().OrderByDescending(a => a.At).Take(8).ToListAsync();
+            var weekAgo = DateTime.UtcNow.AddDays(-7);
+            return Results.Ok(new
+            {
+                totalUsers = users.Count,
+                activeUsers = users.Count(u => u.IsActive),
+                newUsersThisWeek = users.Count(u => u.CreatedAt >= weekAgo),
+                usersByRole = AllRoles.ToDictionary(r => r, r => users.Count(u => u.Role == r)),
+                totalQuotes = quotes.Count,
+                totalRevenue = quotes.Where(q => q.Status is "approved" or "completed").Sum(q => q.FinalAmount),
+                totalContacts = owners.Count,
+                departments = Departments.Select(d => new
+                {
+                    name = d,
+                    users = quotes.Where(q => q.Department == d).Select(q => q.OwnerEmail)
+                        .Concat(owners.Where(c => c.Department == d).Select(c => c.OwnerEmail)).Distinct().Count()
+                }),
+                recentActivity = recent.Select(a => new { a.Action, a.Module, user = a.UserEmail, at = Iso(a.At), a.Success })
+            });
+        });
     }
 
     // ---------------------------------------------------------------- statistics
