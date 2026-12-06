@@ -2,9 +2,10 @@ using QuotationApi;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
-using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
@@ -13,31 +14,86 @@ using QuotationApi.Models;
 using QuotationApi.Services;
 
 var builder = WebApplication.CreateBuilder(args);
+var isDev = builder.Environment.IsDevelopment();
 
-// SQLite by default; set ConnectionStrings:Default to a SQL Server string to switch.
-var cs = builder.Configuration.GetConnectionString("Default") ?? "Data Source=quotations.db";
+// Hosts such as Render tell the app which port to listen on.
+if (Environment.GetEnvironmentVariable("PORT") is { Length: > 0 } port)
+    builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+
+// ---- database: PostgreSQL in production (migrations), SQL Server or SQLite for local work ----
+var cs = DbProvider.NormalizeConnectionString(builder.Configuration.GetConnectionString("Default")
+         ?? Environment.GetEnvironmentVariable("DATABASE_URL") ?? "Data Source=quotations.db");
+var provider = DbProvider.Detect(cs);
 builder.Services.AddDbContext<AppDbContext>(o =>
 {
-    if (cs.Contains("Server=", StringComparison.OrdinalIgnoreCase)) o.UseSqlServer(cs);
-    else o.UseSqlite(cs);
+    switch (provider)
+    {
+        case DbKind.Postgres: o.UseNpgsql(cs); break;
+        case DbKind.SqlServer: o.UseSqlServer(cs); break;
+        default: o.UseSqlite(cs); break;
+    }
 });
 builder.Services.AddScoped<ITaxCalculator, TaxCalculator>();
-// The React portal runs on a different port in development, so allow it to call this API.
+builder.Services.AddMemoryCache();
+builder.Services.AddScoped<SettingsService>();
+
+// ---- CORS: only the sites listed in Cors:Origins (plus localhost while developing) ----
+var allowedOrigins = (builder.Configuration["Cors:Origins"] ?? "")
+    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
-    .SetIsOriginAllowed(origin => new Uri(origin).IsLoopback)
+    .SetIsOriginAllowed(origin => CorsRules.IsAllowed(origin, allowedOrigins, isDev))
     .AllowAnyHeader().AllowAnyMethod()));
 
-var jwtKey = builder.Configuration["Jwt:Key"] ?? "dev-only-secret-key-change-me-0123456789";
+// ---- sign-in tokens ----
+var jwtKey = builder.Configuration["Jwt:Key"];
+if (string.IsNullOrWhiteSpace(jwtKey))
+{
+    if (!isDev) throw new InvalidOperationException("Jwt:Key must be set (at least 32 characters) outside development.");
+    jwtKey = "dev-only-secret-key-change-me-0123456789";
+}
+if (jwtKey.Length < 32) throw new InvalidOperationException("Jwt:Key must be at least 32 characters.");
 var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey));
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-    .AddJwtBearer(o => o.TokenValidationParameters = new TokenValidationParameters
+    .AddJwtBearer(o =>
     {
-        ValidateIssuer = false,
-        ValidateAudience = false,
-        IssuerSigningKey = key,
-        ValidateIssuerSigningKey = true
+        o.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = false,
+            ValidateAudience = false,
+            IssuerSigningKey = key,
+            ValidateIssuerSigningKey = true,
+            ClockSkew = TimeSpan.FromMinutes(1)
+        };
+        // A disabled or deleted account stops working straight away, not when its token expires.
+        o.Events = new JwtBearerEvents
+        {
+            OnTokenValidated = async ctx =>
+            {
+                var id = ctx.Principal?.FindFirstValue(ClaimTypes.NameIdentifier);
+                if (!int.TryParse(id, out var userId)) return;   // tokens without a user id (development tokens)
+                var db = ctx.HttpContext.RequestServices.GetRequiredService<AppDbContext>();
+                if (!await db.Users.AsNoTracking().AnyAsync(u => u.Id == userId && u.IsActive))
+                    ctx.Fail("Account is disabled or no longer exists.");
+            }
+        };
     });
 builder.Services.AddAuthorization();
+
+// ---- limit password guessing and sign-up spam ----
+builder.Services.AddRateLimiter(o =>
+{
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.AddPolicy("auth", ctx => RateLimitPartition.GetFixedWindowLimiter(
+        ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = builder.Configuration.GetValue("RateLimit:AuthPerMinute", 10), Window = TimeSpan.FromMinutes(1) }));
+});
+builder.Services.Configure<ForwardedHeadersOptions>(o =>
+{
+    o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    o.KnownNetworks.Clear();   // the host's proxy sits in front of the app
+    o.KnownProxies.Clear();
+});
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(o =>
 {
@@ -57,63 +113,53 @@ builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.Converters.Ad
 
 var app = builder.Build();
 
-using (var scope = app.Services.CreateScope())
-{
-    var seedDb = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    seedDb.Database.EnsureCreated();
-    // The four demo accounts shown on the portal's sign-in page; passwords are stored hashed.
-    if (!seedDb.Users.Any())
-    {
-        AppUser U(string email, string first, string last, string role, string dept, string deptId) => new()
-        {
-            Email = email, FirstName = first, LastName = last, Role = role, Department = dept, DepartmentId = deptId,
-            PasswordHash = PasswordHasher.Hash("password123")
-        };
-        seedDb.Users.AddRange(
-            U("admin@shivaanalyticals.com", "Admin", "User", "admin", "Food and agriculture", "1"),
-            U("sales@shivaanalyticals.com", "Sales", "Representative", "sales", "Ores and minerals", "2"),
-            U("support@shivaanalyticals.com", "Support", "Specialist", "support", "Environmental", "4"),
-            U("management@shivaanalyticals.com", "Management", "Director", "management", "Pharmaceutical", "5"));
-        seedDb.SaveChanges();
-    }
-}
-
-// Reference data: the laboratory test catalogue used when building quotations.
+// ---- create or update the database, then add the starting data ----
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    var file = Path.Combine(app.Environment.ContentRootPath, "Data", "lab-tests.json");
-    if (!db.LabTests.Any() && File.Exists(file))
-    {
-        foreach (var t in System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsArray())
-            db.LabTests.Add(new LabTest
-            {
-                Id = t!["id"]!.GetValue<string>(), Name = t["name"]!.GetValue<string>(),
-                Category = t["category"]!.GetValue<string>(), IsActive = t["isActive"]?.GetValue<bool>() ?? true,
-                Json = t.ToJsonString()
-            });
-        db.SaveChanges();
-    }
+    if (provider == DbKind.Postgres) db.Database.Migrate();   // versioned schema changes
+    else db.Database.EnsureCreated();                         // quick local databases
+    SeedData.Run(db, app.Configuration, isDev, app.Environment.ContentRootPath, app.Logger);
 }
 
+app.UseForwardedHeaders();
 app.UseCors();
+app.UseRateLimiter();
+app.Use(async (ctx, next) =>
+{
+    ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    ctx.Response.Headers["X-Frame-Options"] = "DENY";
+    ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+    await next();
+});
 
-app.UseSwagger();
-app.UseSwaggerUI();
+if (isDev || app.Configuration.GetValue("Swagger:Enabled", false))
+{
+    app.UseSwagger();
+    app.UseSwaggerUI();
+}
 app.UseAuthentication();
 app.UseAuthorization();
 
+// Used by the host to see whether the app and its database are healthy.
+app.MapGet("/healthz", async (AppDbContext db) =>
+    await db.Database.CanConnectAsync() ? Results.Ok(new { status = "ok" }) : Results.StatusCode(503));
+
 string[] roles = { "Sales", "Support", "Management" };
 
-// DEMO ONLY: issues a token for any username/role so the role-based endpoints can be tried in Swagger.
-app.MapPost("/auth/token", (TokenRequest req) =>
+// DEVELOPMENT ONLY: issues a token for any username/role so the older endpoints can be tried in Swagger.
+// It is never mapped in production, where it would let anyone act as any role.
+if (isDev)
 {
-    if (!roles.Contains(req.Role)) return Results.BadRequest($"Role must be one of: {string.Join(", ", roles)}");
-    var claims = new[] { new Claim(ClaimTypes.Name, req.Username), new Claim(ClaimTypes.Role, req.Role) };
-    var token = new JwtSecurityToken(claims: claims, expires: DateTime.UtcNow.AddHours(2),
-        signingCredentials: new SigningCredentials(key, SecurityAlgorithms.HmacSha256));
-    return Results.Ok(new { token = new JwtSecurityTokenHandler().WriteToken(token) });
-});
+    app.MapPost("/auth/token", (TokenRequest req) =>
+    {
+        if (!roles.Contains(req.Role)) return Results.BadRequest($"Role must be one of: {string.Join(", ", roles)}");
+        var claims = new[] { new Claim(ClaimTypes.Name, req.Username), new Claim(ClaimTypes.Role, req.Role) };
+        var token = new JwtSecurityToken(claims: claims, expires: DateTime.UtcNow.AddHours(2),
+            signingCredentials: new SigningCredentials(key, SecurityAlgorithms.HmacSha256));
+        return Results.Ok(new { token = new JwtSecurityTokenHandler().WriteToken(token) });
+    });
+}
 
 var api = app.MapGroup("/api/quotations");
 
@@ -176,10 +222,10 @@ api.MapPatch("/{id:int}/status", async (int id, StatusRequest req, AppDbContext 
     return Results.Ok(q);
 }).RequireAuthorization(p => p.RequireRole("Management"));
 
-// ---- Sales portal: login ----
+// ---- Sales portal: login and sign-up ----
 string RoleClaim(string role) => char.ToUpper(role[0]) + role[1..];
 
-app.MapPost("/auth/login", async (LoginRequest req, AppDbContext db) =>
+app.MapPost("/auth/login", async (LoginRequest req, AppDbContext db, SettingsService settings) =>
 {
     var email = (req.Email ?? "").Trim().ToLowerInvariant();
     var u = await db.Users.FirstOrDefaultAsync(x => x.Email == email);
@@ -193,10 +239,10 @@ app.MapPost("/auth/login", async (LoginRequest req, AppDbContext db) =>
     u.LastLoginAt = DateTime.UtcNow;
     PortalEndpoints.Audit(db, u.Email, "Signed in", "Authentication", u.Role);
     await db.SaveChangesAsync();
-    return Results.Ok(IssueLogin(u));
-});
+    return Results.Ok(IssueLogin(u, await settings.GetInt(SettingsService.TokenHours, 8)));
+}).RequireRateLimiting("auth");
 
-object IssueLogin(AppUser u)
+object IssueLogin(AppUser u, int hours)
 {
     var claims = new[]
     {
@@ -204,7 +250,7 @@ object IssueLogin(AppUser u)
         new Claim(ClaimTypes.NameIdentifier, u.Id.ToString()),
         new Claim(ClaimTypes.GivenName, u.FirstName), new Claim(ClaimTypes.Surname, u.LastName)
     };
-    var jwt = new JwtSecurityToken(claims: claims, expires: DateTime.UtcNow.AddHours(8),
+    var jwt = new JwtSecurityToken(claims: claims, expires: DateTime.UtcNow.AddHours(hours),
         signingCredentials: new SigningCredentials(key, SecurityAlgorithms.HmacSha256));
     return new
     {
@@ -214,17 +260,21 @@ object IssueLogin(AppUser u)
 }
 
 // Self-service sign-up. Only Sales and Support can be chosen; Management and Admin accounts are created by an administrator.
-app.MapPost("/auth/register", async (RegisterRequest req, AppDbContext db) =>
+app.MapPost("/auth/register", async (RegisterRequest req, AppDbContext db, SettingsService settings) =>
 {
+    if (!await settings.GetBool(SettingsService.AllowSelfSignup, true))
+        return Results.Json(new { error = "Sign-up is closed. Ask an administrator for an account." }, statusCode: 403);
+
     var first = (req.FirstName ?? "").Trim();
     var last = (req.LastName ?? "").Trim();
     var email = (req.Email ?? "").Trim().ToLowerInvariant();
     var role = (req.Role ?? "").Trim().ToLowerInvariant();
+    var minPassword = await settings.GetInt(SettingsService.MinPasswordLength, 8);
 
     if (first.Length is 0 or > 100 || last.Length is 0 or > 100) return Results.BadRequest(new { error = "First and last name are required." });
     if (!System.Net.Mail.MailAddress.TryCreate(email, out var parsed) || parsed.Address != email || email.Length > 200)
         return Results.BadRequest(new { error = "Enter a valid email address." });
-    if ((req.Password ?? "").Length < 8) return Results.BadRequest(new { error = "Password must be at least 8 characters." });
+    if ((req.Password ?? "").Length < minPassword) return Results.BadRequest(new { error = $"Password must be at least {minPassword} characters." });
     if (role is not ("sales" or "support")) return Results.BadRequest(new { error = "Role must be Sales or Support." });
     if (await db.Users.AnyAsync(u => u.Email == email)) return Results.Conflict(new { error = "An account with this email already exists." });
 
@@ -237,8 +287,11 @@ app.MapPost("/auth/register", async (RegisterRequest req, AppDbContext db) =>
     try { await db.SaveChangesAsync(); }
     catch (DbUpdateException) { return Results.Conflict(new { error = "An account with this email already exists." }); }
     return Results.Created("/auth/login", new { email, role });
-});
+}).RequireRateLimiting("auth");
 
 PortalEndpoints.Map(app);
 
 app.Run();
+
+// Lets the integration tests start the whole app.
+public partial class Program { }

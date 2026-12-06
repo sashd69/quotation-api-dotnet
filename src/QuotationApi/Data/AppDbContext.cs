@@ -15,6 +15,8 @@ public class AppDbContext : DbContext
     public DbSet<PortalQuote> PortalQuotes => Set<PortalQuote>();
     public DbSet<LabTest> LabTests => Set<LabTest>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
+    public DbSet<Department> Departments => Set<Department>();
+    public DbSet<AppSetting> AppSettings => Set<AppSetting>();
     public DbSet<PortalComplaint> PortalComplaints => Set<PortalComplaint>();
     public DbSet<PortalSample> PortalSamples => Set<PortalSample>();
     public DbSet<SalesTargetRow> SalesTargets => Set<SalesTargetRow>();
@@ -38,6 +40,9 @@ public class AppDbContext : DbContext
         b.Entity<PortalQuote>().Property(q => q.FinalAmount).HasPrecision(18, 2);
         b.Entity<LabTest>().HasKey(t => t.Id);
         b.Entity<AuditLog>().HasIndex(a => a.At);
+        b.Entity<Department>().HasIndex(d => d.Name).IsUnique();
+        b.Entity<Department>().Property(d => d.Budget).HasPrecision(18, 2);
+        b.Entity<AppSetting>().HasKey(s => s.Key);
         b.Entity<PortalComplaint>().HasKey(c => c.Id);
         b.Entity<PortalComplaint>().HasIndex(c => c.Status);
         b.Entity<PortalSample>().HasKey(s => s.Id);

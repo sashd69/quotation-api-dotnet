@@ -5,14 +5,23 @@ using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using QuotationApi.Data;
 using QuotationApi.Models;
+using QuotationApi.Services;
 
 namespace QuotationApi;
 
 /// <summary>REST endpoints used by the React sales portal. The server owns ids, timestamps, totals and statistics.</summary>
 public static class PortalEndpoints
 {
-    public static readonly string[] Departments =
+    public static readonly string[] DefaultDepartments =
         { "Food and agriculture", "Ores and minerals", "Materials", "Environmental", "Pharmaceutical" };
+
+    /// <summary>Departments that can receive new work, in the order they were created.</summary>
+    static async Task<List<string>> ActiveDepartments(AppDbContext db) =>
+        await db.Departments.AsNoTracking().Where(d => d.IsActive).OrderBy(d => d.Id).Select(d => d.Name).ToListAsync();
+
+    /// <summary>Every department, including switched-off ones that still have history.</summary>
+    static async Task<List<string>> AllDepartments(AppDbContext db) =>
+        await db.Departments.AsNoTracking().OrderBy(d => d.Id).Select(d => d.Name).ToListAsync();
 
     static readonly string[] ProgressStatuses =
         { "initial_call", "offline_meeting", "quotation_phase", "negotiation", "closed_won", "closed_lost" };
@@ -86,7 +95,7 @@ public static class PortalEndpoints
         {
             if (ValidateContact(body) is { } err) return Bad(err);
             var dept = Str(body, "department") ?? "";
-            if (!Departments.Contains(dept)) return Bad("Choose a department first.");
+            if (!(await ActiveDepartments(db)).Contains(dept)) return Bad("Choose an active department first.");
 
             var now = DateTime.UtcNow;
             var status = Str(body, "progressStatus")!;
@@ -272,7 +281,7 @@ public static class PortalEndpoints
         {
             if (PrepareQuote(body) is { } err) return Bad(err);
             var dept = Str(body, "department") ?? "";
-            if (!Departments.Contains(dept)) return Bad("Choose a department first.");
+            if (!(await ActiveDepartments(db)).Contains(dept)) return Bad("Choose an active department first.");
             var status = Str(body, "status") ?? "draft";
             if (!SalesQuoteStatuses.Contains(status)) return Bad("A new quote must start as draft or pending.");
 
@@ -407,7 +416,7 @@ public static class PortalEndpoints
             return Json(await q.OrderBy(t => t.Name).Select(t => t.Json).ToListAsync());
         }).RequireAuthorization();
 
-        app.MapGet("/api/departments", () => Results.Ok(Departments)).RequireAuthorization();
+        app.MapGet("/api/departments", async (AppDbContext db) => Results.Ok(await ActiveDepartments(db))).RequireAuthorization();
     }
 
     // ---------------------------------------------------------------- support: samples and complaints
@@ -605,8 +614,10 @@ public static class PortalEndpoints
             return Results.Content(row.Json, "application/json");
         }).RequireAuthorization(p => p.RequireRole("Management", "Admin"));
 
-        mgmt.MapGet("/overview", async (AppDbContext db, string? department) =>
+        mgmt.MapGet("/overview", async (AppDbContext db, SettingsService settings, string? department) =>
         {
+            var deptNames = await AllDepartments(db);
+            var itemsPerPerson = await settings.GetInt(SettingsService.ItemsPerPerson, 10);
             var now = DateTime.UtcNow;
             var monthStart = new DateTime(now.Year, now.Month, 1);
             var prevStart = monthStart.AddMonths(-1);
@@ -630,7 +641,7 @@ public static class PortalEndpoints
             var inScopeQuotes = string.IsNullOrWhiteSpace(department) ? quotes : quotes.Where(q => q.Department == department).ToList();
             var inScopeContacts = string.IsNullOrWhiteSpace(department) ? contacts : contacts.Where(c => c.Department == department).ToList();
 
-            var departments = Departments.Select(d =>
+            var departments = deptNames.Select(d =>
             {
                 var qs = quotes.Where(q => q.Department == d).ToList();
                 var cs = contacts.Where(c => c.Department == d).ToList();
@@ -675,12 +686,12 @@ public static class PortalEndpoints
                 e.revenue, e.averageQuoteValue, e.efficiency, ranking = i + 1, e.trend })
             .ToList();
 
-            var resources = Departments.Select(d =>
+            var resources = deptNames.Select(d =>
             {
                 var open = quotes.Count(q => q.Department == d && q.Status is "draft" or "pending" or "revised")
                          + complaints.Count(c => c.Status is "open" or "in_progress" && quoteDept.TryGetValue(c.RelatedQuoteId ?? "", out var cd) && cd == d);
                 var team = Math.Max(1, departments.First(x => x.department == d).totalEmployees + (supportCount > 0 ? 1 : 0));
-                var capacity = team * 10;   // each team member is assumed to handle about 10 open items at a time
+                var capacity = team * itemsPerPerson;   // open items one person can handle: an admin setting
                 var utilization = (int)Math.Round(open * 100.0 / capacity);
                 return new { department = d, currentWorkload = open, capacity, utilization, recommendedAction = ResourceAdvice(utilization) };
             }).ToList();
@@ -861,13 +872,14 @@ public static class PortalEndpoints
         admin.MapGet("/users", async (AppDbContext db) =>
             Results.Ok((await db.Users.AsNoTracking().OrderBy(u => u.Id).ToListAsync()).Select(UserDto)));
 
-        admin.MapPost("/users", async (AdminUserRequest req, ClaimsPrincipal u, AppDbContext db) =>
+        admin.MapPost("/users", async (AdminUserRequest req, ClaimsPrincipal u, AppDbContext db, SettingsService settings) =>
         {
+            var minPassword = await settings.GetInt(SettingsService.MinPasswordLength, 8);
             var email = (req.Email ?? "").Trim().ToLowerInvariant();
             var role = (req.Role ?? "").Trim().ToLowerInvariant();
             if (string.IsNullOrWhiteSpace(req.FirstName) || string.IsNullOrWhiteSpace(req.LastName)) return Bad("First and last name are required.");
             if (!System.Net.Mail.MailAddress.TryCreate(email, out var parsed) || parsed.Address != email) return Bad("Enter a valid email address.");
-            if ((req.Password ?? "").Length < 8) return Bad("Password must be at least 8 characters.");
+            if ((req.Password ?? "").Length < minPassword) return Bad($"Password must be at least {minPassword} characters.");
             if (!AllRoles.Contains(role)) return Bad("Unknown role.");
             if (await db.Users.AnyAsync(x => x.Email == email)) return Results.Conflict(new { error = "An account with this email already exists." });
             var user = new AppUser
@@ -881,8 +893,9 @@ public static class PortalEndpoints
             return Results.Created($"/api/admin/users/{user.Id}", UserDto(user));
         });
 
-        admin.MapPut("/users/{id:int}", async (int id, AdminUserRequest req, ClaimsPrincipal me, AppDbContext db) =>
+        admin.MapPut("/users/{id:int}", async (int id, AdminUserRequest req, ClaimsPrincipal me, AppDbContext db, SettingsService settings) =>
         {
+            var minPassword = await settings.GetInt(SettingsService.MinPasswordLength, 8);
             var user = await db.Users.FindAsync(id);
             if (user is null) return Results.NotFound();
             var selfEdit = user.Email == EmailOf(me);
@@ -903,7 +916,7 @@ public static class PortalEndpoints
             if (req.Department is not null) user.Department = req.Department;
             if (!string.IsNullOrEmpty(req.Password))
             {
-                if (req.Password.Length < 8) return Bad("Password must be at least 8 characters.");
+                if (req.Password.Length < minPassword) return Bad($"Password must be at least {minPassword} characters.");
                 user.PasswordHash = Services.PasswordHasher.Hash(req.Password);
             }
             Audit(db, EmailOf(me), "User updated", "Administration", user.Email);
@@ -924,6 +937,84 @@ public static class PortalEndpoints
             return Results.NoContent();
         });
 
+        // ---- departments (names stay fixed once created, because quotes and contacts refer to them)
+        object DeptDto(Department d, int staff) => new
+        {
+            id = d.Id.ToString(), name = d.Name, description = d.Description, head = d.Head, budget = d.Budget,
+            isActive = d.IsActive, employeeCount = staff, createdAt = Iso(d.CreatedAt), updatedAt = Iso(d.UpdatedAt)
+        };
+
+        admin.MapGet("/departments", async (AppDbContext db) =>
+        {
+            var staffByDept = (await db.PortalQuotes.AsNoTracking().Select(q => new { q.Department, q.OwnerEmail }).ToListAsync())
+                .Concat((await db.PortalContacts.AsNoTracking().Select(c => new { c.Department, c.OwnerEmail }).ToListAsync()))
+                .GroupBy(x => x.Department).ToDictionary(g => g.Key, g => g.Select(x => x.OwnerEmail).Distinct().Count());
+            return Results.Ok((await db.Departments.AsNoTracking().OrderBy(d => d.Id).ToListAsync())
+                .Select(d => DeptDto(d, staffByDept.GetValueOrDefault(d.Name))));
+        });
+
+        admin.MapPost("/departments", async (DepartmentRequest req, ClaimsPrincipal me, AppDbContext db) =>
+        {
+            var name = (req.Name ?? "").Trim();
+            if (name.Length is 0 or > 100) return Bad("Department name is required (up to 100 characters).");
+            if (await db.Departments.AnyAsync(d => d.Name == name)) return Results.Conflict(new { error = "A department with this name already exists." });
+            if (req.Budget < 0) return Bad("Budget cannot be negative.");
+            var d = new Department { Name = name, Head = Cut(req.Head, 200), Description = Cut(req.Description, 500), Budget = req.Budget ?? 0, IsActive = req.IsActive ?? true };
+            db.Departments.Add(d);
+            Audit(db, EmailOf(me), "Department created", "Administration", name);
+            await db.SaveChangesAsync();
+            return Results.Created($"/api/admin/departments/{d.Id}", DeptDto(d, 0));
+        });
+
+        admin.MapPut("/departments/{id:int}", async (int id, DepartmentRequest req, ClaimsPrincipal me, AppDbContext db) =>
+        {
+            var d = await db.Departments.FindAsync(id);
+            if (d is null) return Results.NotFound();
+            if (req.Name is not null && req.Name.Trim() != d.Name) return Bad("A department cannot be renamed because existing quotes refer to it. Create a new one instead.");
+            if (req.Budget < 0) return Bad("Budget cannot be negative.");
+            if (req.Head is not null) d.Head = Cut(req.Head, 200);
+            if (req.Description is not null) d.Description = Cut(req.Description, 500);
+            if (req.Budget is { } b) d.Budget = b;
+            if (req.IsActive is { } active) d.IsActive = active;
+            d.UpdatedAt = DateTime.UtcNow;
+            Audit(db, EmailOf(me), "Department updated", "Administration", d.Name);
+            await db.SaveChangesAsync();
+            return Results.Ok(DeptDto(d, 0));
+        });
+
+        // ---- system settings the server really uses
+        admin.MapGet("/settings", async (AppDbContext db) =>
+            Results.Ok((await db.AppSettings.AsNoTracking().OrderBy(s => s.Category).ThenBy(s => s.Key).ToListAsync()).Select(s => new
+            {
+                id = s.Key, key = s.Key, value = s.Value, description = s.Description, category = s.Category, dataType = s.DataType,
+                min = s.Min, max = s.Max, isEditable = true, lastModified = Iso(s.UpdatedAt), modifiedBy = s.UpdatedBy
+            })));
+
+        admin.MapPut("/settings/{key}", async (string key, JsonObject body, ClaimsPrincipal me, AppDbContext db, SettingsService settings) =>
+        {
+            var s = await db.AppSettings.FindAsync(key);
+            if (s is null) return Results.NotFound();
+            var value = (body["value"]?.ToString() ?? "").Trim();
+            switch (s.DataType)
+            {
+                case "number":
+                    if (!int.TryParse(value, out var n)) return Bad("Enter a whole number.");
+                    if (n < (s.Min ?? int.MinValue) || n > (s.Max ?? int.MaxValue)) return Bad($"Enter a number between {s.Min} and {s.Max}.");
+                    value = n.ToString();
+                    break;
+                case "boolean":
+                    if (!bool.TryParse(value, out var flag)) return Bad("Enter true or false.");
+                    value = flag.ToString().ToLowerInvariant();
+                    break;
+            }
+            s.Value = value; s.UpdatedAt = DateTime.UtcNow; s.UpdatedBy = FullName(me);
+            Audit(db, EmailOf(me), "Setting changed", "Administration", $"{key} = {value}");
+            await db.SaveChangesAsync();
+            settings.Invalidate();
+            return Results.Ok(new { id = s.Key, key = s.Key, value = s.Value, description = s.Description, category = s.Category,
+                dataType = s.DataType, min = s.Min, max = s.Max, isEditable = true, lastModified = Iso(s.UpdatedAt), modifiedBy = s.UpdatedBy });
+        });
+
         admin.MapGet("/audit", async (AppDbContext db, int? limit) =>
             Results.Ok((await db.AuditLogs.AsNoTracking().OrderByDescending(a => a.At).Take(Math.Clamp(limit ?? 200, 1, 1000)).ToListAsync())
                 .Select(a => new { id = a.Id.ToString(), userId = "", userEmail = a.UserEmail, action = a.Action, module = a.Module,
@@ -931,6 +1022,7 @@ public static class PortalEndpoints
 
         admin.MapGet("/overview", async (AppDbContext db) =>
         {
+            var deptNames = await AllDepartments(db);
             var users = await db.Users.AsNoTracking().Select(u => new { u.Role, u.IsActive, u.CreatedAt }).ToListAsync();
             var quotes = await db.PortalQuotes.AsNoTracking().Select(q => new { q.Department, q.Status, q.FinalAmount, q.OwnerEmail }).ToListAsync();
             var owners = await db.PortalContacts.AsNoTracking().Select(c => new { c.Department, c.OwnerEmail }).ToListAsync();
@@ -945,7 +1037,7 @@ public static class PortalEndpoints
                 totalQuotes = quotes.Count,
                 totalRevenue = quotes.Where(q => q.Status is "approved" or "completed").Sum(q => q.FinalAmount),
                 totalContacts = owners.Count,
-                departments = Departments.Select(d => new
+                departments = deptNames.Select(d => new
                 {
                     name = d,
                     users = quotes.Where(q => q.Department == d).Select(q => q.OwnerEmail)

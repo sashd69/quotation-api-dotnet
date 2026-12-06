@@ -93,6 +93,32 @@ public class SalesTargetRow
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
 
+public class Department
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = "";
+    public string Head { get; set; } = "";
+    public string Description { get; set; } = "";
+    public decimal Budget { get; set; }
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>A setting the server really reads (token lifetime, password rules, ...). Edited by an admin.</summary>
+public class AppSetting
+{
+    public string Key { get; set; } = "";
+    public string Value { get; set; } = "";
+    public string Description { get; set; } = "";
+    public string Category { get; set; } = "";
+    public string DataType { get; set; } = "string";   // string | number | boolean
+    public int? Min { get; set; }
+    public int? Max { get; set; }
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    public string UpdatedBy { get; set; } = "";
+}
+
 public class AuditLog
 {
     public int Id { get; set; }
@@ -105,5 +131,6 @@ public class AuditLog
 }
 
 public record AdminUserRequest(string? FirstName, string? LastName, string? Email, string? Password, string? Role, string? Department, bool? IsActive);
+public record DepartmentRequest(string? Name, string? Head, string? Description, decimal? Budget, bool? IsActive);
 public record LoginRequest(string Email, string Password);
 public record RegisterRequest(string FirstName, string LastName, string Email, string Password, string Role);

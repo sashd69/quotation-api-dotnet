@@ -1,0 +1,28 @@
+# Render Blueprint: one click creates the API and its PostgreSQL database.
+# Dashboard -> New -> Blueprint -> pick this repository.
+databases:
+  - name: shiva-portal-db
+    plan: free
+    databaseName: shiva_portal
+
+services:
+  - type: web
+    name: shiva-portal-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: ConnectionStrings__Default
+        fromDatabase:
+          name: shiva-portal-db
+          property: connectionString
+      - key: Jwt__Key
+        generateValue: true          # a long random secret, created once by Render
+      - key: Cors__Origins
+        sync: false                  # your site, e.g. https://shiva-analyticals-qms.vercel.app
+      - key: Seed__AdminEmail
+        sync: false                  # first administrator
+      - key: Seed__AdminPassword
+        sync: false                  # at least 12 characters
