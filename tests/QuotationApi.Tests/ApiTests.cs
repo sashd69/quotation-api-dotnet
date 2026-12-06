@@ -1,0 +1,322 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using QuotationApi.Data;
+using Xunit;
+
+namespace QuotationApi.Tests;
+
+/// <summary>Starts the real app against a throw-away SQLite file and exercises it over HTTP.</summary>
+public class ApiFactory : WebApplicationFactory<Program>
+{
+    public string DbFile { get; } = Path.Combine(Path.GetTempPath(), $"portal-test-{Guid.NewGuid():N}.db");
+    public string EnvName { get; init; } = "Development";
+    public Dictionary<string, string?> Extra { get; init; } = new();
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.UseEnvironment(EnvName);
+        builder.UseSetting("ConnectionStrings:Default", $"Data Source={DbFile}");
+        builder.UseSetting("RateLimit:AuthPerMinute", "1000");
+        foreach (var kv in Extra) builder.UseSetting(kv.Key, kv.Value);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        foreach (var f in new[] { DbFile, DbFile + "-shm", DbFile + "-wal" }) try { File.Delete(f); } catch { }
+    }
+}
+
+public static class Http
+{
+    public static async Task<HttpClient> SignedIn(this ApiFactory f, string email, string password = "password123")
+    {
+        var c = f.CreateClient();
+        var res = await c.PostAsJsonAsync("/auth/login", new { email, password });
+        res.EnsureSuccessStatusCode();
+        var token = (await res.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString();
+        c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return c;
+    }
+
+    public static async Task<JsonElement> Json(this HttpResponseMessage r) => await r.Content.ReadFromJsonAsync<JsonElement>();
+
+    public static object Quote(string status = "pending", decimal unitPrice = 1000, int qty = 2, string tax = "CGST_SGST", string dept = "Materials") => new
+    {
+        title = "Test package", customerName = "Acme Labs", taxType = tax, status, department = dept,
+        finalAmount = 1, subtotal = 1, tests = new[] { new { testName = "pH", unitPrice, quantity = qty } }
+    };
+}
+
+public class ApiTests : IClassFixture<ApiFactory>
+{
+    private readonly ApiFactory _f;
+    public ApiTests(ApiFactory f) => _f = f;
+
+    [Fact]
+    public async Task Wrong_password_is_rejected_and_right_one_signs_in()
+    {
+        var c = _f.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await c.PostAsJsonAsync("/auth/login", new { email = "sales@shivaanalyticals.com", password = "nope" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await c.PostAsJsonAsync("/auth/login", new { email = "sales@shivaanalyticals.com", password = "password123" })).StatusCode);
+    }
+
+    [Fact]
+    public async Task Endpoints_need_a_token()
+    {
+        var c = _f.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await c.GetAsync("/api/quotes")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await c.GetAsync("/api/admin/users")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Server_calculates_the_totals_whatever_the_client_sends()
+    {
+        var sales = await _f.SignedIn("sales@shivaanalyticals.com");
+        var res = await sales.PostAsJsonAsync("/api/quotes", Http.Quote(unitPrice: 1000, qty: 2));
+        Assert.Equal(HttpStatusCode.Created, res.StatusCode);
+        var q = await res.Json();
+        Assert.Equal(2000m, q.GetProperty("subtotal").GetDecimal());
+        Assert.Equal(180m, q.GetProperty("cgstAmount").GetDecimal());
+        Assert.Equal(180m, q.GetProperty("sgstAmount").GetDecimal());
+        Assert.Equal(2360m, q.GetProperty("finalAmount").GetDecimal());
+        Assert.Equal("Two Thousand Three Hundred Sixty Rupees Only", q.GetProperty("amountInWords").GetString());
+        Assert.StartsWith($"Q-{DateTime.UtcNow.Year}-", q.GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task Interstate_and_lut_quotes_use_the_right_tax()
+    {
+        var sales = await _f.SignedIn("sales@shivaanalyticals.com");
+        var igst = await (await sales.PostAsJsonAsync("/api/quotes", Http.Quote(tax: "IGST"))).Json();
+        Assert.Equal(360m, igst.GetProperty("igstAmount").GetDecimal());
+        var lut = await (await sales.PostAsJsonAsync("/api/quotes", Http.Quote(tax: "LUT"))).Json();
+        Assert.Equal(0m, lut.GetProperty("totalTaxAmount").GetDecimal());
+        Assert.Equal(2000m, lut.GetProperty("finalAmount").GetDecimal());
+    }
+
+    [Fact]
+    public async Task Invalid_quotes_are_refused()
+    {
+        var sales = await _f.SignedIn("sales@shivaanalyticals.com");
+        Assert.Equal(HttpStatusCode.BadRequest, (await sales.PostAsJsonAsync("/api/quotes", new { title = "", customerName = "x", taxType = "IGST", department = "Materials", tests = new[] { new { unitPrice = 1, quantity = 1 } } })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await sales.PostAsJsonAsync("/api/quotes", Http.Quote(qty: 0))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await sales.PostAsJsonAsync("/api/quotes", Http.Quote(dept: "Made up"))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await sales.PostAsJsonAsync("/api/quotes", Http.Quote(status: "approved"))).StatusCode);
+    }
+
+    [Fact]
+    public async Task Only_management_can_approve_and_only_pending_quotes()
+    {
+        var sales = await _f.SignedIn("sales@shivaanalyticals.com");
+        var mgmt = await _f.SignedIn("management@shivaanalyticals.com");
+        var pending = (await (await sales.PostAsJsonAsync("/api/quotes", Http.Quote("pending"))).Json()).GetProperty("id").GetString();
+        var draft = (await (await sales.PostAsJsonAsync("/api/quotes", Http.Quote("draft"))).Json()).GetProperty("id").GetString();
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await sales.PutAsJsonAsync($"/api/quotes/{pending}/decision", new { status = "approved" })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await mgmt.PutAsJsonAsync($"/api/quotes/{draft}/decision", new { status = "approved" })).StatusCode);
+        var ok = await mgmt.PutAsJsonAsync($"/api/quotes/{pending}/decision", new { status = "approved" });
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        Assert.Equal("approved", (await ok.Json()).GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task People_can_only_change_their_own_records()
+    {
+        var owner = await _f.SignedIn("sales@shivaanalyticals.com");
+        var reg = await _f.CreateClient().PostAsJsonAsync("/auth/register", new { firstName = "Other", lastName = "Rep", email = "other.rep@example.com", password = "otherpass1", role = "sales" });
+        Assert.Equal(HttpStatusCode.Created, reg.StatusCode);
+        var other = await _f.SignedIn("other.rep@example.com", "otherpass1");
+
+        var id = (await (await owner.PostAsJsonAsync("/api/quotes", Http.Quote())).Json()).GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.Forbidden, (await other.DeleteAsync($"/api/quotes/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await other.PutAsJsonAsync($"/api/quotes/{id}", Http.Quote())).StatusCode);
+        var theirs = await (await other.GetAsync("/api/quotes")).Json();
+        Assert.DoesNotContain(theirs.EnumerateArray(), x => x.GetProperty("id").GetString() == id);
+        Assert.Equal(HttpStatusCode.NoContent, (await owner.DeleteAsync($"/api/quotes/{id}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Roles_are_enforced_on_other_areas()
+    {
+        var sales = await _f.SignedIn("sales@shivaanalyticals.com");
+        var support = await _f.SignedIn("support@shivaanalyticals.com");
+        var mgmt = await _f.SignedIn("management@shivaanalyticals.com");
+        Assert.Equal(HttpStatusCode.Forbidden, (await sales.GetAsync("/api/complaints")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await support.PostAsJsonAsync("/api/quotes", Http.Quote())).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await mgmt.GetAsync("/api/admin/users")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await sales.GetAsync("/api/management/overview")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Complaints_get_ticket_numbers_and_a_status_history()
+    {
+        var support = await _f.SignedIn("support@shivaanalyticals.com");
+        var created = await support.PostAsJsonAsync("/api/complaints", new { customerName = "Acme", customerEmail = "a@acme.com", complaintDescription = "Late report", priority = "urgent" });
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var ticket = (await created.Json()).GetProperty("id").GetString()!;
+        Assert.StartsWith("TKT-", ticket);
+        var resolved = await (await support.PutAsJsonAsync($"/api/complaints/{ticket}/status", new { status = "resolved", notes = "Sent" })).Json();
+        Assert.Equal(2, resolved.GetProperty("statusHistory").GetArrayLength());
+        Assert.True(resolved.TryGetProperty("resolvedAt", out _));
+    }
+
+    [Fact]
+    public async Task Admin_safety_rules()
+    {
+        var admin = await _f.SignedIn("admin@shivaanalyticals.com");
+        var users = await (await admin.GetAsync("/api/admin/users")).Json();
+        var me = users.EnumerateArray().First(u => u.GetProperty("email").GetString() == "admin@shivaanalyticals.com").GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync($"/api/admin/users/{me}", new { isActive = false })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.DeleteAsync($"/api/admin/users/{me}")).StatusCode);
+
+        var sales = await _f.SignedIn("sales@shivaanalyticals.com");
+        await sales.PostAsJsonAsync("/api/quotes", Http.Quote());
+        var salesId = users.EnumerateArray().First(u => u.GetProperty("email").GetString() == "sales@shivaanalyticals.com").GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.DeleteAsync($"/api/admin/users/{salesId}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_disabled_account_stops_working_immediately()
+    {
+        var admin = await _f.SignedIn("admin@shivaanalyticals.com");
+        await _f.CreateClient().PostAsJsonAsync("/auth/register", new { firstName = "Temp", lastName = "User", email = "temp.user@example.com", password = "temppass12", role = "support" });
+        var temp = await _f.SignedIn("temp.user@example.com", "temppass12");
+        Assert.Equal(HttpStatusCode.OK, (await temp.GetAsync("/api/samples")).StatusCode);
+
+        var users = await (await admin.GetAsync("/api/admin/users")).Json();
+        var id = users.EnumerateArray().First(u => u.GetProperty("email").GetString() == "temp.user@example.com").GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync($"/api/admin/users/{id}", new { isActive = false })).StatusCode);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await temp.GetAsync("/api/samples")).StatusCode);   // the old token no longer works
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _f.CreateClient().PostAsJsonAsync("/auth/login", new { email = "temp.user@example.com", password = "temppass12" })).StatusCode);
+    }
+
+    [Fact]
+    public async Task Settings_change_how_the_server_behaves()
+    {
+        var admin = await _f.SignedIn("admin@shivaanalyticals.com");
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("/api/admin/settings/auth.minPasswordLength", new { value = "3" })).StatusCode);   // below the allowed range
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/admin/settings/auth.minPasswordLength", new { value = "12" })).StatusCode);
+        var weak = await _f.CreateClient().PostAsJsonAsync("/auth/register", new { firstName = "A", lastName = "B", email = "weak@example.com", password = "short12345", role = "sales" });
+        Assert.Equal(HttpStatusCode.BadRequest, weak.StatusCode);   // 10 characters, but 12 are now required
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/admin/settings/auth.minPasswordLength", new { value = "8" })).StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/admin/settings/auth.allowSelfSignup", new { value = "false" })).StatusCode);
+        var closed = await _f.CreateClient().PostAsJsonAsync("/auth/register", new { firstName = "A", lastName = "B", email = "closed@example.com", password = "longenough1", role = "sales" });
+        Assert.Equal(HttpStatusCode.Forbidden, closed.StatusCode);
+        await admin.PutAsJsonAsync("/api/admin/settings/auth.allowSelfSignup", new { value = "true" });
+    }
+
+    [Fact]
+    public async Task Departments_can_be_added_and_switched_off_but_not_renamed()
+    {
+        var admin = await _f.SignedIn("admin@shivaanalyticals.com");
+        var sales = await _f.SignedIn("sales@shivaanalyticals.com");
+        var created = await admin.PostAsJsonAsync("/api/admin/departments", new { name = "Textiles", head = "A. Rao" });
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var id = (await created.Json()).GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.Created, (await sales.PostAsJsonAsync("/api/quotes", Http.Quote(dept: "Textiles"))).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.PostAsJsonAsync("/api/admin/departments", new { name = "Textiles" })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync($"/api/admin/departments/{id}", new { name = "Fabrics" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync($"/api/admin/departments/{id}", new { isActive = false })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await sales.PostAsJsonAsync("/api/quotes", Http.Quote(dept: "Textiles"))).StatusCode);   // switched off
+    }
+
+    [Fact]
+    public async Task Management_overview_counts_only_approved_revenue()
+    {
+        var sales = await _f.SignedIn("sales@shivaanalyticals.com");
+        var mgmt = await _f.SignedIn("management@shivaanalyticals.com");
+        var before = (await (await mgmt.GetAsync("/api/management/overview?department=Pharmaceutical")).Json()).GetProperty("departments")
+            .EnumerateArray().First(d => d.GetProperty("department").GetString() == "Pharmaceutical").GetProperty("totalRevenue").GetDecimal();
+        var id = (await (await sales.PostAsJsonAsync("/api/quotes", Http.Quote("pending", 5000, 1, "IGST", "Pharmaceutical"))).Json()).GetProperty("id").GetString();
+
+        var mid = (await (await mgmt.GetAsync("/api/management/overview")).Json()).GetProperty("departments")
+            .EnumerateArray().First(d => d.GetProperty("department").GetString() == "Pharmaceutical").GetProperty("totalRevenue").GetDecimal();
+        Assert.Equal(before, mid);   // pending quotes are not revenue yet
+
+        await mgmt.PutAsJsonAsync($"/api/quotes/{id}/decision", new { status = "approved" });
+        var after = (await (await mgmt.GetAsync("/api/management/overview")).Json()).GetProperty("departments")
+            .EnumerateArray().First(d => d.GetProperty("department").GetString() == "Pharmaceutical").GetProperty("totalRevenue").GetDecimal();
+        Assert.Equal(before + 5900m, after);   // 5000 plus 18% IGST
+    }
+}
+
+public class ProductionSafetyTests
+{
+    private static ApiFactory Prod(Dictionary<string, string?>? extra = null) => new()
+    {
+        EnvName = "Production",
+        Extra = new Dictionary<string, string?> { ["Jwt:Key"] = "a-long-random-production-secret-0123456789", ["Seed:AdminEmail"] = "boss@example.com", ["Seed:AdminPassword"] = "a-strong-password-1" }
+            .Concat(extra ?? new()).ToDictionary(k => k.Key, k => k.Value)
+    };
+
+    [Fact]
+    public async Task Production_has_no_demo_accounts_no_token_shortcut_and_no_swagger()
+    {
+        using var f = Prod();
+        var c = f.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await c.PostAsJsonAsync("/auth/login", new { email = "admin@shivaanalyticals.com", password = "password123" })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await c.PostAsJsonAsync("/auth/token", new { username = "x", role = "Management" })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await c.GetAsync("/swagger/index.html")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await c.GetAsync("/healthz")).StatusCode);
+        var boss = await f.SignedIn("boss@example.com", "a-strong-password-1");
+        Assert.Equal(HttpStatusCode.OK, (await boss.GetAsync("/api/admin/users")).StatusCode);
+    }
+
+    [Fact]
+    public void Production_refuses_to_start_without_a_signing_key()
+    {
+        using var f = new ApiFactory { EnvName = "Production" };
+        Assert.ThrowsAny<Exception>(() => f.CreateClient());
+    }
+
+    [Fact]
+    public async Task Production_only_allows_listed_websites_and_limits_sign_in_attempts()
+    {
+        using var f = Prod(new() { ["Cors:Origins"] = "https://portal.example.com,*.vercel.app", ["RateLimit:AuthPerMinute"] = "3" });
+        var c = f.CreateClient();
+        async Task<string?> Origin(string o)
+        {
+            var req = new HttpRequestMessage(HttpMethod.Options, "/auth/login");
+            req.Headers.Add("Origin", o); req.Headers.Add("Access-Control-Request-Method", "POST");
+            var res = await c.SendAsync(req);
+            return res.Headers.TryGetValues("Access-Control-Allow-Origin", out var v) ? v.First() : null;
+        }
+        Assert.Equal("https://portal.example.com", await Origin("https://portal.example.com"));
+        Assert.Equal("https://my-branch.vercel.app", await Origin("https://my-branch.vercel.app"));
+        Assert.Null(await Origin("https://evil.example.net"));
+        Assert.Null(await Origin("http://localhost:5173"));   // localhost is development only
+
+        HttpStatusCode last = default;
+        for (var i = 0; i < 5; i++) last = (await c.PostAsJsonAsync("/auth/login", new { email = "x@y.com", password = "wrong" })).StatusCode;
+        Assert.Equal(HttpStatusCode.TooManyRequests, last);
+    }
+}
+
+public class ConfigHelpersTests
+{
+    [Fact]
+    public void Render_style_database_urls_become_connection_strings()
+    {
+        var cs = DbProvider.NormalizeConnectionString("postgres://app:p%40ss@db.example.com:5432/shiva");
+        Assert.Equal(DbKind.Postgres, DbProvider.Detect(cs));
+        Assert.Contains("Host=db.example.com", cs);
+        Assert.Contains("Username=app", cs);
+        Assert.Contains("Password=p@ss", cs);
+        Assert.Contains("Database=shiva", cs);
+    }
+
+    [Theory]
+    [InlineData("Server=.\\SQLEXPRESS;Database=x", DbKind.SqlServer)]
+    [InlineData("Data Source=quotations.db", DbKind.Sqlite)]
+    [InlineData("Host=localhost;Database=x", DbKind.Postgres)]
+    public void Provider_is_detected_from_the_connection_string(string cs, DbKind expected) =>
+        Assert.Equal(expected, DbProvider.Detect(cs));
+}
