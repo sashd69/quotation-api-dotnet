@@ -174,7 +174,7 @@ public static class PortalEndpoints
         if (string.IsNullOrWhiteSpace(Str(b, "customerName"))) return "Customer name is required.";
         if (b["tests"] is not JsonArray tests || tests.Count == 0) return "Add at least one test.";
         var taxType = Str(b, "taxType");
-        if (taxType is not ("CGST_SGST" or "IGST")) return "Choose a tax type.";
+        if (taxType is not ("CGST_SGST" or "IGST" or "LUT")) return "Choose a tax type.";
 
         decimal subtotal = 0;
         foreach (var node in tests)
@@ -191,7 +191,7 @@ public static class PortalEndpoints
         var total = subtotal + extra;
         decimal cgst = 0, sgst = 0, igst = 0;
         if (taxType == "CGST_SGST") { cgst = Math.Round(total * 9 / 100, 2); sgst = Math.Round(total * 9 / 100, 2); }
-        else igst = Math.Round(total * 18 / 100, 2);
+        else if (taxType == "IGST") igst = Math.Round(total * 18 / 100, 2);   // LUT (export under letter of undertaking) carries no tax
         var withTax = total + cgst + sgst + igst;
         var final = Math.Round(withTax, 0, MidpointRounding.AwayFromZero);
 
@@ -207,7 +207,28 @@ public static class PortalEndpoints
         b["totalTaxAmount"] = cgst + sgst + igst;
         b["roundOff"] = final - withTax;
         b["finalAmount"] = final;
+        b["amountInWords"] = RupeesInWords(final);
         return null;
+    }
+
+    static readonly string[] Ones = { "", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve",
+        "Thirteen", "Fourteen", "Fifteen", "Sixteen", "Seventeen", "Eighteen", "Nineteen" };
+    static readonly string[] TensWords = { "", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety" };
+    static string BelowHundred(long n) => n < 20 ? Ones[n] : TensWords[n / 10] + (n % 10 > 0 ? " " + Ones[n % 10] : "");
+    static string BelowThousand(long n) =>
+        (n >= 100 ? Ones[n / 100] + " Hundred" + (n % 100 > 0 ? " " : "") : "") + (n % 100 > 0 ? BelowHundred(n % 100) : "");
+
+    /// <summary>Indian-style amount in words (crore / lakh / thousand).</summary>
+    public static string RupeesInWords(decimal amount)
+    {
+        var n = (long)Math.Round(Math.Abs(amount), MidpointRounding.AwayFromZero);
+        if (n == 0) return "Zero Rupees Only";
+        var parts = new List<string>();
+        if (n / 10000000 > 0) parts.Add(BelowThousand(n / 10000000) + " Crore");
+        if (n % 10000000 / 100000 > 0) parts.Add(BelowHundred(n % 10000000 / 100000) + " Lakh");
+        if (n % 100000 / 1000 > 0) parts.Add(BelowHundred(n % 100000 / 1000) + " Thousand");
+        if (n % 1000 > 0) parts.Add(BelowThousand(n % 1000));
+        return string.Join(" ", parts) + " Rupees Only";
     }
 
     static async Task<string> NextQuoteNumber(AppDbContext db, int year)
