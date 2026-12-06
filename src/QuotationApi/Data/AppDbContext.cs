@@ -10,6 +10,9 @@ public class AppDbContext : DbContext
     public DbSet<Quotation> Quotations => Set<Quotation>();
     public DbSet<QuotationItem> Items => Set<QuotationItem>();
     public DbSet<ContactLog> ContactLogs => Set<ContactLog>();
+    public DbSet<AppUser> Users => Set<AppUser>();
+    public DbSet<PortalContact> PortalContacts => Set<PortalContact>();
+    public DbSet<PortalQuote> PortalQuotes => Set<PortalQuote>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -19,5 +22,10 @@ public class AppDbContext : DbContext
             b.Entity<Quotation>().Property(p).HasPrecision(18, 2);
         b.Entity<QuotationItem>().Property(i => i.UnitPrice).HasPrecision(18, 2);
         b.Entity<QuotationItem>().Property(i => i.GstRate).HasPrecision(5, 2);
+
+        b.Entity<AppUser>().HasIndex(u => u.Email).IsUnique();
+        b.Entity<PortalContact>().HasKey(c => new { c.Owner, c.Id });
+        b.Entity<PortalQuote>().HasKey(q => new { q.Owner, q.Id });
+        b.Entity<PortalQuote>().Property(q => q.FinalAmount).HasPrecision(18, 2);
     }
 }

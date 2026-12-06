@@ -1,6 +1,7 @@
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
@@ -20,6 +21,10 @@ builder.Services.AddDbContext<AppDbContext>(o =>
     else o.UseSqlite(cs);
 });
 builder.Services.AddScoped<ITaxCalculator, TaxCalculator>();
+// The React portal runs on a different port in development, so allow it to call this API.
+builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
+    .SetIsOriginAllowed(origin => new Uri(origin).IsLoopback)
+    .AllowAnyHeader().AllowAnyMethod()));
 
 var jwtKey = builder.Configuration["Jwt:Key"] ?? "dev-only-secret-key-change-me-0123456789";
 var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey));
@@ -52,7 +57,27 @@ builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.Converters.Ad
 var app = builder.Build();
 
 using (var scope = app.Services.CreateScope())
-    scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.EnsureCreated();
+{
+    var seedDb = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    seedDb.Database.EnsureCreated();
+    // The four demo accounts shown on the portal's sign-in page; passwords are stored hashed.
+    if (!seedDb.Users.Any())
+    {
+        AppUser U(string email, string first, string last, string role, string dept, string deptId) => new()
+        {
+            Email = email, FirstName = first, LastName = last, Role = role, Department = dept, DepartmentId = deptId,
+            PasswordHash = PasswordHasher.Hash("password123")
+        };
+        seedDb.Users.AddRange(
+            U("admin@shivaanalyticals.com", "Admin", "User", "admin", "Food and agriculture", "1"),
+            U("sales@shivaanalyticals.com", "Sales", "Representative", "sales", "Ores and minerals", "2"),
+            U("support@shivaanalyticals.com", "Support", "Specialist", "support", "Environmental", "4"),
+            U("management@shivaanalyticals.com", "Management", "Director", "management", "Pharmaceutical", "5"));
+        seedDb.SaveChanges();
+    }
+}
+
+app.UseCors();
 
 app.UseSwagger();
 app.UseSwaggerUI();
@@ -131,5 +156,96 @@ api.MapPatch("/{id:int}/status", async (int id, StatusRequest req, AppDbContext 
     await db.SaveChangesAsync();
     return Results.Ok(q);
 }).RequireAuthorization(p => p.RequireRole("Management"));
+
+// ---- Sales portal: login ----
+string RoleClaim(string role) => char.ToUpper(role[0]) + role[1..];
+
+app.MapPost("/auth/login", async (LoginRequest req, AppDbContext db) =>
+{
+    var email = (req.Email ?? "").Trim().ToLowerInvariant();
+    var u = await db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Email == email);
+    if (u is null || !PasswordHasher.Verify(req.Password ?? "", u.PasswordHash))
+        return Results.Json(new { error = "Invalid email or password" }, statusCode: 401);
+
+    var claims = new[] { new Claim(ClaimTypes.Name, u.Email), new Claim(ClaimTypes.Role, RoleClaim(u.Role)) };
+    var jwt = new JwtSecurityToken(claims: claims, expires: DateTime.UtcNow.AddHours(8),
+        signingCredentials: new SigningCredentials(key, SecurityAlgorithms.HmacSha256));
+    return Results.Ok(new
+    {
+        token = new JwtSecurityTokenHandler().WriteToken(jwt),
+        user = new { id = u.Id.ToString(), u.Email, u.FirstName, u.LastName, u.Role, u.Department, u.DepartmentId }
+    });
+});
+
+// ---- Sales portal: contacts and quotations ----
+// GET returns the signed-in user's records; PUT replaces that user's whole list in one transaction.
+static string JsonArray(IEnumerable<string> items) => "[" + string.Join(",", items) + "]";
+static string Str(JsonElement e, string name) =>
+    e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+static decimal Num(JsonElement e, string name) =>
+    e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDecimal() : 0m;
+static string Cut(string s, int max) => s.Length <= max ? s : s[..max];
+
+var portal = app.MapGroup("/api/portal").RequireAuthorization();
+
+portal.MapGet("/contacts", async (ClaimsPrincipal user, AppDbContext db) =>
+{
+    var owner = user.Identity!.Name!;
+    var rows = await db.PortalContacts.AsNoTracking().Where(c => c.Owner == owner).OrderBy(c => c.UpdatedAt).Select(c => c.Json).ToListAsync();
+    return Results.Content(JsonArray(rows), "application/json");
+});
+
+portal.MapPut("/contacts", async (JsonElement body, ClaimsPrincipal user, AppDbContext db) =>
+{
+    if (body.ValueKind != JsonValueKind.Array) return Results.BadRequest("Expected a JSON array.");
+    var owner = user.Identity!.Name!;
+    var rows = new List<PortalContact>();
+    foreach (var e in body.EnumerateArray())
+    {
+        var id = Str(e, "id");
+        if (id == "") return Results.BadRequest("Every contact needs an id.");
+        rows.Add(new PortalContact
+        {
+            Owner = owner, Id = Cut(id, 100), CustomerName = Cut(Str(e, "customerName"), 200),
+            Status = Cut(Str(e, "progressStatus"), 50), Json = e.GetRawText()
+        });
+    }
+    await using var tx = await db.Database.BeginTransactionAsync();
+    db.PortalContacts.RemoveRange(db.PortalContacts.Where(c => c.Owner == owner));
+    db.PortalContacts.AddRange(rows.DistinctBy(r => r.Id));
+    await db.SaveChangesAsync();
+    await tx.CommitAsync();
+    return Results.Ok(new { saved = rows.Count });
+});
+
+portal.MapGet("/quotes", async (ClaimsPrincipal user, AppDbContext db) =>
+{
+    var owner = user.Identity!.Name!;
+    var rows = await db.PortalQuotes.AsNoTracking().Where(q => q.Owner == owner).OrderBy(q => q.UpdatedAt).Select(q => q.Json).ToListAsync();
+    return Results.Content(JsonArray(rows), "application/json");
+});
+
+portal.MapPut("/quotes", async (JsonElement body, ClaimsPrincipal user, AppDbContext db) =>
+{
+    if (body.ValueKind != JsonValueKind.Array) return Results.BadRequest("Expected a JSON array.");
+    var owner = user.Identity!.Name!;
+    var rows = new List<PortalQuote>();
+    foreach (var e in body.EnumerateArray())
+    {
+        var id = Str(e, "id");
+        if (id == "") return Results.BadRequest("Every quote needs an id.");
+        rows.Add(new PortalQuote
+        {
+            Owner = owner, Id = Cut(id, 100), Title = Cut(Str(e, "title"), 300), CustomerName = Cut(Str(e, "customerName"), 200),
+            Status = Cut(Str(e, "status"), 50), FinalAmount = Num(e, "finalAmount"), Json = e.GetRawText()
+        });
+    }
+    await using var tx = await db.Database.BeginTransactionAsync();
+    db.PortalQuotes.RemoveRange(db.PortalQuotes.Where(q => q.Owner == owner));
+    db.PortalQuotes.AddRange(rows.DistinctBy(r => r.Id));
+    await db.SaveChangesAsync();
+    await tx.CommitAsync();
+    return Results.Ok(new { saved = rows.Count });
+});
 
 app.Run();

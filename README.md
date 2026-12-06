@@ -24,6 +24,14 @@ Get a token via `POST /auth/token` (demo endpoint) with role `Sales`, `Support` 
 ## Switch to SQL Server
 `ConnectionStrings__Default="Server=...;Database=Quotes;Trusted_Connection=True;TrustServerCertificate=True"`
 
+## Sales portal backend (SQL Server)
+The React sales portal can use this API as its database layer.
+- `POST /auth/login` checks email and password against the `Users` table (PBKDF2-hashed; four demo accounts are seeded).
+- `GET/PUT /api/portal/contacts` and `/api/portal/quotes` load and save the signed-in user's records (JWT required).
+- Tables: `Users`, `PortalContacts`, `PortalQuotes` (key columns plus the full record as JSON).
+
+Run it with `./run-sqlserver.ps1`, then start the portal with `VITE_API_URL=http://localhost:5099`.
+
 ## Notes
 - `/auth/token` is a demo shortcut; a real deployment would use an identity provider.
 - Tax logic is isolated in `TaxCalculator` (injected via DI) and covered by xUnit tests.
