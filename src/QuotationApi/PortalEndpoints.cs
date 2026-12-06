@@ -51,6 +51,7 @@ public static class PortalEndpoints
         MapQuotes(app);
         MapReference(app);
         MapMetrics(app);
+        MapSupport(app);
     }
 
     // ---------------------------------------------------------------- contacts
@@ -404,6 +405,168 @@ public static class PortalEndpoints
         }).RequireAuthorization();
 
         app.MapGet("/api/departments", () => Results.Ok(Departments)).RequireAuthorization();
+    }
+
+    // ---------------------------------------------------------------- support: samples and complaints
+    static readonly string[] ComplaintStatuses = { "open", "in_progress", "resolved", "closed" };
+    static readonly string[] ComplaintPriorities = { "low", "medium", "high", "urgent" };
+
+    static void MapSupport(WebApplication app)
+    {
+        var staff = new[] { "Support", "Management", "Admin" };
+
+        // ---- samples received against a quotation
+        var samples = app.MapGroup("/api/samples").RequireAuthorization(p => p.RequireRole(staff));
+
+        samples.MapGet("/", async (AppDbContext db, string? quoteId) =>
+        {
+            var q = db.PortalSamples.AsNoTracking().AsQueryable();
+            if (!string.IsNullOrWhiteSpace(quoteId)) q = q.Where(s => s.QuoteId == quoteId);
+            return Json(await q.OrderByDescending(s => s.CreatedAt).Select(s => s.Json).ToListAsync());
+        });
+
+        samples.MapPost("/", async (JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        {
+            var quoteId = Str(body, "quoteId") ?? "";
+            if (!await db.PortalQuotes.AnyAsync(q => q.Id == quoteId)) return Bad("That quotation does not exist.");
+            if (string.IsNullOrWhiteSpace(Str(body, "sampleType"))) return Bad("Sample type is required.");
+            if (Num(body, "samplesReceived") < 0 || Num(body, "actualSampleValue") < 0 || Num(body, "originalQuantity") < 0)
+                return Bad("Quantities cannot be negative.");
+
+            var now = DateTime.UtcNow;
+            body["id"] = "SR-" + Guid.NewGuid().ToString("N")[..10].ToUpperInvariant();
+            body["receivedBy"] = FullName(u);
+            body["createdAt"] = Iso(now);
+            body["updatedAt"] = Iso(now);
+            var row = new PortalSample
+            {
+                Id = Str(body, "id")!, QuoteId = quoteId, CreatedByEmail = EmailOf(u),
+                SamplesReceived = (int)Num(body, "samplesReceived"), CreatedAt = now, UpdatedAt = now, Json = body.ToJsonString()
+            };
+            db.PortalSamples.Add(row);
+            Audit(db, row.CreatedByEmail, "Sample recorded", "Support", $"{quoteId}: {row.SamplesReceived} received");
+            await db.SaveChangesAsync();
+            return Results.Content(row.Json, "application/json", statusCode: 201);
+        }).RequireAuthorization(p => p.RequireRole("Support"));
+
+        // ---- customer complaints
+        var complaints = app.MapGroup("/api/complaints").RequireAuthorization(p => p.RequireRole(staff));
+
+        complaints.MapGet("/", async (AppDbContext db) =>
+            Json(await db.PortalComplaints.AsNoTracking().OrderByDescending(c => c.CreatedAt).Select(c => c.Json).ToListAsync()));
+
+        complaints.MapPost("/", async (JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        {
+            if (string.IsNullOrWhiteSpace(Str(body, "customerName"))) return Bad("Customer name is required.");
+            if (string.IsNullOrWhiteSpace(Str(body, "complaintDescription"))) return Bad("Describe the complaint.");
+            var email = Str(body, "customerEmail");
+            if (!string.IsNullOrWhiteSpace(email) && !System.Net.Mail.MailAddress.TryCreate(email, out _)) return Bad("Enter a valid customer email.");
+            var priority = Str(body, "priority") ?? "medium";
+            if (!ComplaintPriorities.Contains(priority)) return Bad("Choose a valid priority.");
+            var related = Str(body, "relatedQuoteId") ?? "";
+            if (related != "" && !await db.PortalQuotes.AnyAsync(q => q.Id == related)) return Bad("The related quotation does not exist.");
+
+            var now = DateTime.UtcNow;
+            var prefix = $"TKT-{now.Year}-";
+            for (var attempt = 0; ; attempt++)
+            {
+                var ids = await db.PortalComplaints.Where(c => c.Id.StartsWith(prefix)).Select(c => c.Id).ToListAsync();
+                var max = ids.Select(i => int.TryParse(i[prefix.Length..], out var n) ? n : 0).DefaultIfEmpty(0).Max();
+                var ticket = $"{prefix}{max + 1:D4}";
+
+                body["id"] = ticket;
+                body["ticketNumber"] = ticket;
+                body["status"] = "open";
+                body["priority"] = priority;
+                body["assignedBy"] = FullName(u);
+                body["createdAt"] = Iso(now);
+                body["updatedAt"] = Iso(now);
+                body["attachments"] = body["attachments"]?.DeepClone() ?? new JsonArray();
+                body["statusHistory"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = "ch-" + Guid.NewGuid().ToString("N")[..10], ["fromStatus"] = "", ["toStatus"] = "open",
+                    ["timestamp"] = Iso(now), ["changedBy"] = FullName(u), ["notes"] = "Complaint created"
+                });
+                var row = new PortalComplaint
+                {
+                    Id = ticket, CreatedByEmail = EmailOf(u), CustomerName = Cut(Str(body, "customerName"), 200), Status = "open",
+                    Priority = priority, RelatedQuoteId = related, AssignedTo = Cut(Str(body, "assignedTo"), 200),
+                    CreatedAt = now, UpdatedAt = now, Json = body.ToJsonString()
+                };
+                db.PortalComplaints.Add(row);
+                Audit(db, row.CreatedByEmail, "Complaint opened", "Support", $"{ticket} from {row.CustomerName}");
+                try
+                {
+                    await db.SaveChangesAsync();
+                    return Results.Content(row.Json, "application/json", statusCode: 201);
+                }
+                catch (DbUpdateException) when (attempt < 3) { db.ChangeTracker.Clear(); }
+            }
+        }).RequireAuthorization(p => p.RequireRole("Support"));
+
+        complaints.MapPut("/{id}/status", async (string id, JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        {
+            var row = await db.PortalComplaints.FindAsync(id);
+            if (row is null) return Results.NotFound();
+            var status = Str(body, "status") ?? "";
+            if (!ComplaintStatuses.Contains(status)) return Bad("Unknown status.");
+
+            var now = DateTime.UtcNow;
+            var json = JsonNode.Parse(row.Json)!.AsObject();
+            var history = (json["statusHistory"] as JsonArray)?.DeepClone() as JsonArray ?? new JsonArray();
+            history.Add(new JsonObject
+            {
+                ["id"] = "ch-" + Guid.NewGuid().ToString("N")[..10], ["fromStatus"] = row.Status, ["toStatus"] = status,
+                ["timestamp"] = Iso(now), ["changedBy"] = FullName(u), ["notes"] = Str(body, "notes") ?? ""
+            });
+            json["status"] = status;
+            json["updatedAt"] = Iso(now);
+            json["statusHistory"] = history;
+            if (status is "resolved" or "closed")
+            {
+                json["resolvedAt"] = Iso(now);
+                if (!string.IsNullOrWhiteSpace(Str(body, "notes"))) json["resolutionNotes"] = Str(body, "notes");
+            }
+            row.Status = status; row.UpdatedAt = now; row.Json = json.ToJsonString();
+            Audit(db, EmailOf(u), "Complaint status changed", "Support", $"{id} -> {status}");
+            await db.SaveChangesAsync();
+            return Results.Content(row.Json, "application/json");
+        }).RequireAuthorization(p => p.RequireRole("Support", "Management"));
+
+        complaints.MapPut("/{id}/assign", async (string id, JsonObject body, ClaimsPrincipal u, AppDbContext db) =>
+        {
+            var row = await db.PortalComplaints.FindAsync(id);
+            if (row is null) return Results.NotFound();
+            var to = Cut(Str(body, "assignedTo"), 200).Trim();
+            if (to == "") return Bad("Choose who to assign this to.");
+            var json = JsonNode.Parse(row.Json)!.AsObject();
+            json["assignedTo"] = to;
+            json["updatedAt"] = Iso(DateTime.UtcNow);
+            row.AssignedTo = to; row.UpdatedAt = DateTime.UtcNow; row.Json = json.ToJsonString();
+            Audit(db, EmailOf(u), "Complaint assigned", "Support", $"{id} to {to}");
+            await db.SaveChangesAsync();
+            return Results.Content(row.Json, "application/json");
+        }).RequireAuthorization(p => p.RequireRole("Support", "Management"));
+
+        // ---- numbers for the support dashboard
+        app.MapGet("/api/support/stats", async (AppDbContext db) =>
+        {
+            var today = DateTime.UtcNow.Date;
+            var cs = await db.PortalComplaints.AsNoTracking().Select(c => new { c.Status, c.Priority }).ToListAsync();
+            var sampleCount = await db.PortalSamples.CountAsync();
+            var sampledQuotes = await db.PortalSamples.Select(s => s.QuoteId).Distinct().CountAsync();
+            var waiting = await db.PortalQuotes.CountAsync(q => (q.Status == "approved" || q.Status == "completed") && !db.PortalSamples.Any(s => s.QuoteId == q.Id));
+            return Results.Ok(new
+            {
+                sampleRecords = sampleCount,
+                sampleRecordsToday = await db.PortalSamples.CountAsync(s => s.CreatedAt >= today),
+                quotesWithSamples = sampledQuotes,
+                quotesAwaitingSamples = waiting,
+                activeComplaints = cs.Count(c => c.Status is "open" or "in_progress"),
+                urgentComplaints = cs.Count(c => c.Status is "open" or "in_progress" && c.Priority == "urgent"),
+                resolvedComplaints = cs.Count(c => c.Status is "resolved" or "closed")
+            });
+        }).RequireAuthorization(p => p.RequireRole(staff));
     }
 
     // ---------------------------------------------------------------- statistics

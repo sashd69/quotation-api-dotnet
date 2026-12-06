@@ -55,6 +55,31 @@ public class LabTest
     public string Json { get; set; } = "{}";
 }
 
+public class PortalComplaint
+{
+    public string Id { get; set; } = "";             // ticket number, e.g. TKT-2026-0001
+    public string CreatedByEmail { get; set; } = "";
+    public string CustomerName { get; set; } = "";
+    public string Status { get; set; } = "open";
+    public string Priority { get; set; } = "medium";
+    public string RelatedQuoteId { get; set; } = "";
+    public string AssignedTo { get; set; } = "";
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    public string Json { get; set; } = "{}";
+}
+
+public class PortalSample
+{
+    public string Id { get; set; } = "";
+    public string QuoteId { get; set; } = "";
+    public string CreatedByEmail { get; set; } = "";
+    public int SamplesReceived { get; set; }
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    public string Json { get; set; } = "{}";
+}
+
 public class AuditLog
 {
     public int Id { get; set; }
