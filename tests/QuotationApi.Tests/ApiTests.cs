@@ -739,3 +739,67 @@ public class QuoteChangesTests
         Assert.DoesNotContain(all.EnumerateArray(), s => s.GetProperty("key").GetString()!.StartsWith("bank.") || s.GetProperty("key").GetString()!.StartsWith("company."));
     }
 }
+
+public class DhanukaSheetTests
+{
+    // The numbers from the Dhanuka Group offer: sample preparation 950 -> 650, 13 major oxide package 2500 -> 2000, 18% GST
+    private static double PercentFor(double price, double discounted) => (1 - discounted / price) * 100;
+
+    [Fact]
+    public async Task A_discount_is_per_test_and_typing_a_discounted_price_gives_exactly_that_price()
+    {
+        using var f = new ApiFactory();
+        var sales = await f.SignedIn("sales@shivaanalyticals.com");
+        var res = await sales.PostAsJsonAsync("/api/quotes", new
+        {
+            title = "Techno commercial offer", customerName = "Dhanuka Group", taxType = "IGST", status = "draft", department = "Ores and minerals",
+            tests = new object[]
+            {
+                new { testName = "Sample Preparation", unitPrice = 950, quantity = 1, discountPercent = PercentFor(950, 650) },
+                new { testName = "13 Major Oxide Package", unitPrice = 2500, quantity = 1, discountPercent = PercentFor(2500, 2000) },
+                new { testName = "Full price test", unitPrice = 400, quantity = 1 }                       // no discount on this one
+            }
+        });
+        Assert.Equal(HttpStatusCode.Created, res.StatusCode);
+        var q = await res.Json();
+        var lines = q.GetProperty("tests").EnumerateArray().ToArray();
+        Assert.Equal(650m, lines[0].GetProperty("discountedPrice").GetDecimal());
+        Assert.Equal(2000m, lines[1].GetProperty("discountedPrice").GetDecimal());
+        Assert.Equal(400m, lines[2].GetProperty("discountedPrice").GetDecimal());     // a line without a discount pays the full price
+        Assert.Equal(3050m, q.GetProperty("subtotal").GetDecimal());                  // 650 + 2000 + 400
+        Assert.Equal(3599m, q.GetProperty("finalAmount").GetDecimal());               // plus 18% GST
+    }
+
+    [Fact]
+    public async Task The_notes_that_follow_the_TAT_are_kept_exactly_as_typed_with_their_line_breaks()
+    {
+        using var f = new ApiFactory();
+        var sales = await f.SignedIn("sales@shivaanalyticals.com");
+        var notes = "First note.\n\nGST: 18% applicable on Invoice Value.\nPlease pack the samples suitably.";
+        var res = await sales.PostAsJsonAsync("/api/quotes", new
+        {
+            title = "Offer", customerName = "Dhanuka Group", taxType = "IGST", status = "draft", department = "Ores and minerals",
+            tat = "4 -5 Working Days", notesAfterTat = notes, tests = new[] { new { testName = "x", unitPrice = 100, quantity = 1 } }
+        });
+        var q = await res.Json();
+        Assert.Equal("4 -5 Working Days", q.GetProperty("tat").GetString());
+        Assert.Equal(notes, q.GetProperty("notesAfterTat").GetString());
+    }
+
+    [Fact]
+    public async Task The_standard_notes_start_as_the_three_paragraphs_from_the_offer_and_can_be_changed()
+    {
+        using var f = new ApiFactory();
+        var admin = await f.SignedIn("admin@shivaanalyticals.com");
+        var p = await (await admin.GetAsync("/api/company-profile")).Json();
+        var text = p.GetProperty("quoteNotes").GetString()!;
+        Assert.Contains("Sample Preparation Charges are not applicable", text);
+        Assert.Contains("GST: 18% applicable on Invoice Value as per Govt. Rules", text);
+        Assert.Contains("Please pack the samples suitably", text);
+        Assert.Equal(3, text.Split(new[] { "\n\n" }, StringSplitOptions.None).Length);
+
+        var saved = await admin.PutAsJsonAsync("/api/company-profile", new { quoteNotes = "Only this note." });
+        Assert.Equal("Only this note.", (await saved.Json()).GetProperty("quoteNotes").GetString());
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("/api/company-profile", new { quoteNotes = new string('x', 4001) })).StatusCode);
+    }
+}

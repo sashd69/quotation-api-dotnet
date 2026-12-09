@@ -192,8 +192,8 @@ public static class PortalEndpoints
         var taxType = Str(b, "taxType");
         if (taxType is not ("CGST_SGST" or "IGST" or "LUT")) return "Choose a tax type.";
 
-        // Discount: one percentage for the whole quote, which a test line can override with its own.
-        // The percentage is kept for editing but never printed; the quote shows the discounted price.
+        // Discount is per test. A line without its own percentage pays the full price, except on older quotes that still
+        // carry a quote-wide percentage. The percentage is kept for editing but never printed; the quote shows the discounted price.
         var quoteDiscount = Num(b, "discountPercent");
         if (quoteDiscount < 0 || quoteDiscount > 100) return "The discount must be between 0 and 100 percent.";
         b["discountPercent"] = quoteDiscount;
@@ -213,8 +213,9 @@ public static class PortalEndpoints
             t["totalPrice"] = line;
             subtotal += line;
         }
-        // Turnaround is printed exactly as typed
+        // Turnaround, and the notes that follow it, are printed exactly as typed
         b["tat"] = Cut((Str(b, "tat") ?? "").Trim(), 500);
+        b["notesAfterTat"] = Cut((Str(b, "notesAfterTat") ?? "").Trim(), 4000);
         var extra = Math.Max(0, Num(b, "additionalCharges"));
         var total = subtotal + extra;
         decimal cgst = 0, sgst = 0, igst = 0;
@@ -445,7 +446,8 @@ public static class PortalEndpoints
             {
                 if (body[f.Field] is not JsonValue v || !v.TryGetValue<string>(out var raw)) continue;
                 var value = raw.Trim();
-                if (value.Length > 200) return Bad($"{f.Label} is too long (200 characters at most).");
+                var limit = f.Field == "quoteNotes" ? 4000 : 200;
+                if (value.Length > limit) return Bad($"{f.Label} is too long ({limit} characters at most).");
                 if (f.Field == "name" && value.Length == 0) return Bad("The company name cannot be empty.");
                 if (f.Field == "email" && value.Length > 0 && !System.Net.Mail.MailAddress.TryCreate(value, out _)) return Bad("Enter a valid e-mail address.");
                 if (f.Field == "bankIfsc" && value.Length > 0 && !System.Text.RegularExpressions.Regex.IsMatch(value, "^[A-Za-z]{4}0[A-Za-z0-9]{6}$")) return Bad("The IFSC code should be 11 characters, for example KKBK0000422.");

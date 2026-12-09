@@ -29,6 +29,7 @@ public class SettingsService
         ("pan", "company.pan", "PAN number", "AACCS8434K"),
         ("hsn", "company.hsn", "HSN / SAC code", "998346"),
         ("state", "company.state", "State name and code", "Karnataka (KA)"),
+        ("quoteNotes", "company.quoteNotes", "Notes printed after the TAT on every quotation", "Sample Preparation Charges are not applicable where the Customer submits pulp samples of 300g having a particle size of less than 75 µm. In the case of rock and rock chip samples, the Customer shall provide a sample quantity ranging from 1.0 kg to 2.0 kg, as may be required by the Laboratory, depending upon the particle size, homogeneity, and representativeness of the material.\n\nGST: 18% applicable on Invoice Value as per Govt. Rules, Sample Quantity: 300g in the case of pulp samples of <75 microns.\n\nPlease pack the samples suitably to ensure the integrity of the samples is maintained, avoiding intermixing of the samples due to mishandling during the transportation. May pack the samples in thick polythene covers sealed and further packed in thick cloth covers with indelible identification."),
         ("bankAccountName", "bank.accountName", "Account name", "Shiva Analyticals (India) Private Limited"),
         ("bankName", "bank.name", "Bank", "Kotak Mahindra Bank Ltd."),
         ("bankBranch", "bank.branch", "Branch", ""),
