@@ -66,6 +66,7 @@ public static class PortalEndpoints
         MapManagement(app);
         MapAdmin(app);
         MapTargets(app);
+        MapCompany(app);
     }
 
     // ---------------------------------------------------------------- contacts
@@ -191,6 +192,12 @@ public static class PortalEndpoints
         var taxType = Str(b, "taxType");
         if (taxType is not ("CGST_SGST" or "IGST" or "LUT")) return "Choose a tax type.";
 
+        // Discount: one percentage for the whole quote, which a test line can override with its own.
+        // The percentage is kept for editing but never printed; the quote shows the discounted price.
+        var quoteDiscount = Num(b, "discountPercent");
+        if (quoteDiscount < 0 || quoteDiscount > 100) return "The discount must be between 0 and 100 percent.";
+        b["discountPercent"] = quoteDiscount;
+
         decimal subtotal = 0;
         foreach (var node in tests)
         {
@@ -198,10 +205,16 @@ public static class PortalEndpoints
             var qty = Num(t, "quantity");
             var price = Num(t, "unitPrice");
             if (qty <= 0 || price < 0) return "Every test needs a quantity above zero and a valid price.";
-            var line = Math.Round(qty * price, 2);
+            var discount = t["discountPercent"] is JsonValue dv && (dv.TryGetValue<decimal>(out _) || dv.TryGetValue<double>(out _)) ? Num(t, "discountPercent") : quoteDiscount;
+            if (discount < 0 || discount > 100) return "A test's discount must be between 0 and 100 percent.";
+            var discounted = Math.Round(price * (100 - discount) / 100, 2);
+            var line = Math.Round(qty * discounted, 2);
+            t["discountedPrice"] = discounted;
             t["totalPrice"] = line;
             subtotal += line;
         }
+        // Turnaround is printed exactly as typed
+        b["tat"] = Cut((Str(b, "tat") ?? "").Trim(), 500);
         var extra = Math.Max(0, Num(b, "additionalCharges"));
         var total = subtotal + extra;
         decimal cgst = 0, sgst = 0, igst = 0;
@@ -410,6 +423,43 @@ public static class PortalEndpoints
         }).RequireAuthorization(p => p.RequireRole("Sales"));
     }
 
+    // ---------------------------------------------------------------- company and bank details
+    static void MapCompany(WebApplication app)
+    {
+        static object Profile(Dictionary<string, string> values) =>
+            SettingsService.CompanyFields.ToDictionary(f => f.Field, f => values.GetValueOrDefault(f.Key) ?? f.Default);
+
+        // Printed on every quotation, so any signed-in user may read them
+        app.MapGet("/api/company-profile", async (AppDbContext db) =>
+            Results.Ok(Profile(await db.AppSettings.AsNoTracking().Where(s => s.Category == "Company" || s.Category == "Bank").ToDictionaryAsync(s => s.Key, s => s.Value))))
+            .RequireAuthorization();
+
+        app.MapPut("/api/company-profile", async (JsonObject body, ClaimsPrincipal u, AppDbContext db, SettingsService settings) =>
+        {
+            var allowed = RoleOf(u) is "admin" or "management" || (RoleOf(u) == "sales" && await settings.GetBool(SettingsService.SalesCanEditCatalogue, false));
+            if (!allowed) return Results.StatusCode(403);
+
+            var rows = await db.AppSettings.Where(s => s.Category == "Company" || s.Category == "Bank").ToDictionaryAsync(s => s.Key);
+            var changed = new List<string>();
+            foreach (var f in SettingsService.CompanyFields)
+            {
+                if (body[f.Field] is not JsonValue v || !v.TryGetValue<string>(out var raw)) continue;
+                var value = raw.Trim();
+                if (value.Length > 200) return Bad($"{f.Label} is too long (200 characters at most).");
+                if (f.Field == "name" && value.Length == 0) return Bad("The company name cannot be empty.");
+                if (f.Field == "email" && value.Length > 0 && !System.Net.Mail.MailAddress.TryCreate(value, out _)) return Bad("Enter a valid e-mail address.");
+                if (f.Field == "bankIfsc" && value.Length > 0 && !System.Text.RegularExpressions.Regex.IsMatch(value, "^[A-Za-z]{4}0[A-Za-z0-9]{6}$")) return Bad("The IFSC code should be 11 characters, for example KKBK0000422.");
+                if (f.Field == "bankIfsc") value = value.ToUpperInvariant();
+                if (!rows.TryGetValue(f.Key, out var row)) { row = new AppSetting { Key = f.Key, Category = f.Key.StartsWith("bank.") ? "Bank" : "Company", DataType = "string", Description = f.Label }; db.AppSettings.Add(row); }
+                if (row.Value != value) { row.Value = value; row.UpdatedAt = DateTime.UtcNow; row.UpdatedBy = FullName(u); changed.Add(f.Label); }
+            }
+            if (changed.Count > 0) Audit(db, EmailOf(u), "Company details changed", "Company", string.Join(", ", changed));
+            await db.SaveChangesAsync();
+            settings.Invalidate();
+            return Results.Ok(Profile(await db.AppSettings.AsNoTracking().Where(s => s.Category == "Company" || s.Category == "Bank").ToDictionaryAsync(s => s.Key, s => s.Value)));
+        }).RequireAuthorization();
+    }
+
     // ---------------------------------------------------------------- test catalogue helpers
     static string TestKey(JsonObject t) =>
         string.Join("|", new[] { "name", "category", "subcategory", "methodology" }.Select(k => (Str(t, k) ?? "").Trim().ToLowerInvariant()));
@@ -441,13 +491,13 @@ public static class PortalEndpoints
         else price = Num(b, "unitPrice");
         if (price < 0 || price > 10_000_000) { error = "Price must be between 0 and 1,00,00,000."; return null; }
 
-        var tat = 0m;
-        if (b["turnaroundTime"] is JsonValue tv)
-        {
-            if (tv.TryGetValue<string>(out var tatText)) { if (tatText.Trim().Length > 0 && !decimal.TryParse(tatText, NumberStyles.Number, CultureInfo.InvariantCulture, out tat)) { error = "Turnaround must be a whole number of days."; return null; } }
-            else tat = Num(b, "turnaroundTime");
-        }
-        if (tat < 0 || tat > 365 || tat != Math.Truncate(tat)) { error = "Turnaround must be a whole number of days between 0 and 365."; return null; }
+        // Turnaround (TAT) is free text, kept and printed exactly as typed, for example "5-7 working days".
+        // A bare number from an older version means days.
+        string tat;
+        var tatNode = b["tat"] ?? b["turnaroundTime"];
+        if (tatNode is JsonValue tv && tv.TryGetValue<string>(out var tatText)) tat = Cut(tatText.Trim(), 100);
+        else if (tatNode is JsonValue nv && (nv.TryGetValue<decimal>(out var days) || (nv.TryGetValue<double>(out var dd) && (days = (decimal)dd) >= 0))) tat = days > 0 ? $"{days:0.##} working days" : "";
+        else tat = "";
 
         string Field(string key, int max) => Cut((Str(b, key) ?? "").Trim(), max);
         var accreditation = new JsonArray();
@@ -469,7 +519,8 @@ public static class PortalEndpoints
             ["subcategory"] = Field("subcategory", 200) is { Length: > 0 } sub ? sub : Field("productMaterial", 200),
             ["description"] = Field("description", 1000),
             ["unitPrice"] = Math.Round(price, 2),
-            ["turnaroundTime"] = (int)tat,
+            ["tat"] = tat,
+            ["turnaroundTime"] = int.TryParse(new string(tat.TakeWhile(char.IsDigit).ToArray()), out var firstNumber) ? firstNumber : 0,
             ["accreditation"] = accreditation,
             ["methodology"] = Field("methodology", 200) is { Length: > 0 } m ? m : Field("method", 200),
             ["sampleRequirements"] = Field("sampleRequirements", 200),
@@ -1146,7 +1197,8 @@ public static class PortalEndpoints
 
         // ---- system settings the server really uses
         admin.MapGet("/settings", async (AppDbContext db) =>
-            Results.Ok((await db.AppSettings.AsNoTracking().OrderBy(s => s.Category).ThenBy(s => s.Key).ToListAsync()).Select(s => new
+            Results.Ok((await db.AppSettings.AsNoTracking().Where(s => s.Category != "Company" && s.Category != "Bank" && s.Category != "Internal")
+                .OrderBy(s => s.Category).ThenBy(s => s.Key).ToListAsync()).Select(s => new
             {
                 id = s.Key, key = s.Key, value = s.Value, description = s.Description, category = s.Category, dataType = s.DataType,
                 min = s.Min, max = s.Max, isEditable = true, lastModified = Iso(s.UpdatedAt), modifiedBy = s.UpdatedBy

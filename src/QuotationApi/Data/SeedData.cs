@@ -48,6 +48,17 @@ public static class SeedData
             }
         }
 
+        // Tests saved before turnaround became free text carry only a number of days: show it as typed, with the unit
+        foreach (var t in db.LabTests.ToList())
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(t.Json)!.AsObject();
+            if (node.ContainsKey("tat")) continue;
+            var days = node["turnaroundTime"]?.GetValue<decimal>() ?? 0;
+            node["tat"] = days > 0 ? $"{days:0.##} working days" : "";
+            t.Json = node.ToJsonString();
+        }
+        db.SaveChanges();
+
         if (db.Users.Any()) return;
 
         if (desktop)

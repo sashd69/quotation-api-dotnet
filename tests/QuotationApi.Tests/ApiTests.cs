@@ -500,8 +500,9 @@ public class CatalogueManagementTests
         Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/tests", Test(name: ""))).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/tests", Test(dept: "Nowhere"))).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/tests", Test(price: -5))).StatusCode);
-        var res = await admin.PostAsJsonAsync("/api/tests", new { name = "X", department = "Materials", unitPrice = 10, turnaroundTime = 2.5 });
-        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        // turnaround is free text now, so wording such as "2.5 days" is accepted exactly as typed
+        var res = await admin.PostAsJsonAsync("/api/tests", new { name = "X", department = "Materials", unitPrice = 10, tat = "2.5 days" });
+        Assert.Equal(HttpStatusCode.Created, res.StatusCode);
     }
 
     [Fact]
@@ -625,5 +626,116 @@ public class LaptopCatalogueTests : IDisposable
         var tests = await (await dad2.GetAsync("/api/tests")).Json();
         Assert.Equal(1, tests.GetArrayLength());
         Assert.Equal(testId, tests[0].GetProperty("id").GetString());
+    }
+}
+
+public class QuoteChangesTests
+{
+    private static object Line(decimal price, int qty, object? discount = null, string tat = "") => discount is null
+        ? new { testName = "Protein", productMaterial = "Bakery", unitPrice = price, quantity = qty, tat }
+        : new { testName = "Protein", productMaterial = "Bakery", unitPrice = price, quantity = qty, tat, discountPercent = discount };
+
+    private static object Quote(object[] tests, decimal? discount = null, string tat = "", string tax = "CGST_SGST") => new
+    {
+        title = "Volume package", customerName = "Heemankshi Bakers", taxType = tax, status = "draft", department = "Materials",
+        discountPercent = discount ?? 0m, tat, tests
+    };
+
+    [Fact]
+    public async Task A_quote_wide_discount_lowers_every_line_and_the_totals_are_worked_out_by_the_server()
+    {
+        using var f = new ApiFactory();
+        var sales = await f.SignedIn("sales@shivaanalyticals.com");
+        var res = await sales.PostAsJsonAsync("/api/quotes", Quote(new[] { Line(1000, 10), Line(500, 4) }, discount: 10));
+        Assert.Equal(HttpStatusCode.Created, res.StatusCode);
+        var q = await res.Json();
+        var lines = q.GetProperty("tests").EnumerateArray().ToArray();
+        Assert.Equal(900m, lines[0].GetProperty("discountedPrice").GetDecimal());   // 1000 less 10%
+        Assert.Equal(9000m, lines[0].GetProperty("totalPrice").GetDecimal());       // 10 samples
+        Assert.Equal(450m, lines[1].GetProperty("discountedPrice").GetDecimal());
+        Assert.Equal(1800m, lines[1].GetProperty("totalPrice").GetDecimal());
+        Assert.Equal(10800m, q.GetProperty("subtotal").GetDecimal());
+        Assert.Equal(12744m, q.GetProperty("finalAmount").GetDecimal());            // plus 9% CGST and 9% SGST
+        Assert.Equal(10m, q.GetProperty("discountPercent").GetDecimal());
+    }
+
+    [Fact]
+    public async Task A_test_line_can_have_its_own_discount_and_a_blank_one_follows_the_quote()
+    {
+        using var f = new ApiFactory();
+        var sales = await f.SignedIn("sales@shivaanalyticals.com");
+        var q = await (await sales.PostAsJsonAsync("/api/quotes", Quote(new[] { Line(1000, 1, discount: 25), Line(1000, 1) }, discount: 10))).Json();
+        var lines = q.GetProperty("tests").EnumerateArray().ToArray();
+        Assert.Equal(750m, lines[0].GetProperty("discountedPrice").GetDecimal());   // its own 25%
+        Assert.Equal(900m, lines[1].GetProperty("discountedPrice").GetDecimal());   // follows the quote's 10%
+    }
+
+    [Fact]
+    public async Task Discounts_outside_zero_to_hundred_are_refused()
+    {
+        using var f = new ApiFactory();
+        var sales = await f.SignedIn("sales@shivaanalyticals.com");
+        Assert.Equal(HttpStatusCode.BadRequest, (await sales.PostAsJsonAsync("/api/quotes", Quote(new[] { Line(100, 1) }, discount: 101))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await sales.PostAsJsonAsync("/api/quotes", Quote(new[] { Line(100, 1) }, discount: -1))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await sales.PostAsJsonAsync("/api/quotes", Quote(new[] { Line(100, 1, discount: 150) }))).StatusCode);
+    }
+
+    [Fact]
+    public async Task No_discount_means_the_discounted_price_equals_the_price()
+    {
+        using var f = new ApiFactory();
+        var sales = await f.SignedIn("sales@shivaanalyticals.com");
+        var q = await (await sales.PostAsJsonAsync("/api/quotes", Quote(new[] { Line(7500, 1) }))).Json();
+        Assert.Equal(7500m, q.GetProperty("tests")[0].GetProperty("discountedPrice").GetDecimal());
+        Assert.Equal(8850m, q.GetProperty("finalAmount").GetDecimal());             // the figure on the real Heemankshi quote
+    }
+
+    [Fact]
+    public async Task The_turnaround_text_on_a_quote_is_kept_exactly_as_typed_and_no_expiry_date_is_needed()
+    {
+        using var f = new ApiFactory();
+        var sales = await f.SignedIn("sales@shivaanalyticals.com");
+        var res = await sales.PostAsJsonAsync("/api/quotes", Quote(new[] { Line(100, 1) }, tat: "  5 to 7 working days (urgent: 3)  "));
+        Assert.Equal(HttpStatusCode.Created, res.StatusCode);                        // no expiresAt was sent
+        Assert.Equal("5 to 7 working days (urgent: 3)", (await res.Json()).GetProperty("tat").GetString());
+    }
+
+    [Fact]
+    public async Task A_catalogue_test_keeps_its_turnaround_exactly_as_typed()
+    {
+        using var f = new ApiFactory();
+        var admin = await f.SignedIn("admin@shivaanalyticals.com");
+        var res = await admin.PostAsJsonAsync("/api/tests", new { name = "Protein", department = "Materials", unitPrice = 7500, tat = "8-10 working days", sampleRequirements = "500 g" });
+        Assert.Equal(HttpStatusCode.Created, res.StatusCode);
+        Assert.Equal("8-10 working days", (await res.Json()).GetProperty("tat").GetString());
+
+        var legacy = await (await admin.PostAsJsonAsync("/api/tests", new { name = "Fat", department = "Materials", unitPrice = 100, turnaroundTime = 5 })).Json();
+        Assert.Equal("5 working days", legacy.GetProperty("tat").GetString());       // a bare number from an older version means days
+    }
+
+    [Fact]
+    public async Task Company_and_bank_details_have_the_new_email_and_can_be_changed_by_the_owner_only()
+    {
+        using var f = new ApiFactory();
+        var sales = await f.SignedIn("sales@shivaanalyticals.com");
+        var admin = await f.SignedIn("admin@shivaanalyticals.com");
+
+        var p = await (await sales.GetAsync("/api/company-profile")).Json();
+        Assert.Equal("seetepalli.rao@shivaanalyticals.com", p.GetProperty("email").GetString());
+        Assert.Equal("KKBK0000422", p.GetProperty("bankIfsc").GetString());
+        Assert.Equal("204044006280", p.GetProperty("bankAccountNumber").GetString());
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await sales.PutAsJsonAsync("/api/company-profile", new { bankBranch = "Hoskote" })).StatusCode);   // not until the owner allows it
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("/api/company-profile", new { bankIfsc = "12345" })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("/api/company-profile", new { email = "not an email" })).StatusCode);
+
+        var saved = await (await admin.PutAsJsonAsync("/api/company-profile", new { bankBranch = "Hoskote", bankAccountType = "Current", bankSwift = "KKBKINBB", bankIfsc = "kkbk0000422" })).Json();
+        Assert.Equal("Hoskote", saved.GetProperty("bankBranch").GetString());
+        Assert.Equal("KKBK0000422", saved.GetProperty("bankIfsc").GetString());      // tidied to capitals
+        Assert.Equal("Hoskote", (await (await sales.GetAsync("/api/company-profile")).Json()).GetProperty("bankBranch").GetString());
+
+        // company and bank rows are not mixed into the general settings screen
+        var all = await (await admin.GetAsync("/api/admin/settings")).Json();
+        Assert.DoesNotContain(all.EnumerateArray(), s => s.GetProperty("key").GetString()!.StartsWith("bank.") || s.GetProperty("key").GetString()!.StartsWith("company."));
     }
 }
