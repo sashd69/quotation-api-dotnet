@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Configuration;
 using QuotationApi.Data;
 using QuotationApi.Services;
@@ -557,6 +558,38 @@ public class CatalogueManagementTests
         await admin.PutAsJsonAsync($"/api/tests/{id}", new { name = "Old test", department = "Materials", unitPrice = 7500, subcategory = "Bakery products", methodology = "Kjeldahl", isActive = false });
         Assert.DoesNotContain((await (await admin.GetAsync("/api/tests")).Json()).EnumerateArray(), x => x.GetProperty("id").GetString() == id);
         Assert.Contains((await (await admin.GetAsync("/api/tests?includeInactive=true")).Json()).EnumerateArray(), x => x.GetProperty("id").GetString() == id);
+    }
+}
+
+public class LaptopUpgradeTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "laptop-up-" + Guid.NewGuid().ToString("N"));
+    public void Dispose() { try { Directory.Delete(_root, true); } catch { } }
+
+    private ApiFactory Laptop() => new()
+    {
+        EnvName = "Production",
+        Extra = new() { ["App:DesktopMode"] = "true", ["App:DataFolder"] = Path.Combine(_root, "Data"), ["App:BackupFolder"] = Path.Combine(_root, "Backups") }
+    };
+
+    [Fact]
+    public async Task Sample_tests_left_by_an_earlier_version_are_removed_but_the_owners_own_tests_stay()
+    {
+        using (var f = Laptop())
+        {
+            f.CreateClient();   // starts the app and creates the database
+            using var scope = f.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            db.LabTests.Add(new QuotationApi.Models.LabTest { Id = "550e8400-e29b-41d4-a716-446655440010", Name = "Pesticide Residue Analysis", Category = "Food and agriculture", Json = "{}" });
+            db.LabTests.Add(new QuotationApi.Models.LabTest { Id = "test-mine", Name = "My own test", Category = "Materials", Json = "{\"id\":\"test-mine\",\"name\":\"My own test\"}" });
+            db.SaveChanges();
+        }
+
+        using var again = Laptop();
+        again.CreateClient();
+        using var scope2 = again.Services.CreateScope();
+        var ids = scope2.ServiceProvider.GetRequiredService<AppDbContext>().LabTests.Select(t => t.Id).ToList();
+        Assert.Equal(new[] { "test-mine" }, ids);
     }
 }
 
