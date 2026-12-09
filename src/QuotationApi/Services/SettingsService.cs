@@ -13,6 +13,7 @@ public class SettingsService
     public const string AllowSelfSignup = "auth.allowSelfSignup";
     public const string ItemsPerPerson = "support.itemsPerPerson";
     public const string SelfApproval = "quotes.selfApproval";
+    public const string SalesCanEditCatalogue = "catalogue.salesCanEdit";
 
     private const string CacheKey = "app-settings";
     private readonly AppDbContext _db;
@@ -27,6 +28,7 @@ public class SettingsService
         new AppSetting { Key = MinPasswordLength, Value = "8", Category = "Security", DataType = "number", Min = 8, Max = 64, Description = "Shortest password allowed when creating an account" },
         new AppSetting { Key = AllowSelfSignup, Value = "true", Category = "Security", DataType = "boolean", Description = "Let people create their own Sales or Support account" },
         new AppSetting { Key = SelfApproval, Value = "false", Category = "Quotations", DataType = "boolean", Description = "Let sales staff approve or reject their own quotations (for a business run by one or two people)" },
+        new AppSetting { Key = SalesCanEditCatalogue, Value = "false", Category = "Quotations", DataType = "boolean", Description = "Let sales staff add, change and delete tests in the test catalogue (for a business run by one or two people)" },
         new AppSetting { Key = ItemsPerPerson, Value = "10", Category = "Operations", DataType = "number", Min = 1, Max = 100, Description = "Open quotes and complaints one person can handle at a time (used for the workload view)" }
     };
 

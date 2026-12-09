@@ -18,12 +18,22 @@ public static class SeedData
         var missing = SettingsService.Defaults().Where(s => !existing.Contains(s.Key)).ToList();
         // A business run by one person: they approve their own quotations
         if (config.GetValue("Seed:SelfApproval", desktop))
-            foreach (var s in missing.Where(s => s.Key == SettingsService.SelfApproval)) s.Value = "true";
+            foreach (var s in missing.Where(s => s.Key == SettingsService.SelfApproval || s.Key == SettingsService.SalesCanEditCatalogue)) s.Value = "true";
         if (missing.Count > 0) { db.AppSettings.AddRange(missing); db.SaveChanges(); }
 
-        if (!db.LabTests.Any())
+        // The one-laptop version starts with an empty catalogue: the owner types or imports their own tests.
+        // The sample tests are removed from any copy that already has them (ids are fixed, so real tests are never touched).
+        if (desktop)
         {
-            using var stream = typeof(SeedData).Assembly.GetManifestResourceStream("lab-tests.json");
+            var samples = db.LabTests.Where(t => t.Id.StartsWith("550e8400-e29b-41d4-a716-4466554400")).ToList();
+            if (samples.Count > 0) { db.LabTests.RemoveRange(samples); db.SaveChanges(); }
+        }
+        // Sample tests are added once, on first start only, so deleting them all later does not bring them back
+        else if (!db.AppSettings.Any(s => s.Key == "internal.sampleTestsAdded"))
+        {
+            db.AppSettings.Add(new AppSetting { Key = "internal.sampleTestsAdded", Value = "true", Category = "Internal", DataType = "string", Description = "Marker" });
+            db.SaveChanges();
+            using var stream = db.LabTests.Any() ? null : typeof(SeedData).Assembly.GetManifestResourceStream("lab-tests.json");
             if (stream is not null)
             {
                 using var reader = new StreamReader(stream);

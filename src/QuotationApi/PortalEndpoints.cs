@@ -410,14 +410,168 @@ public static class PortalEndpoints
         }).RequireAuthorization(p => p.RequireRole("Sales"));
     }
 
+    // ---------------------------------------------------------------- test catalogue helpers
+    static string TestKey(JsonObject t) =>
+        string.Join("|", new[] { "name", "category", "subcategory", "methodology" }.Select(k => (Str(t, k) ?? "").Trim().ToLowerInvariant()));
+
+    static async Task<bool> IsDuplicateTest(AppDbContext db, JsonObject test, string? exceptId)
+    {
+        var key = TestKey(test);
+        var sameName = await db.LabTests.AsNoTracking().Where(t => t.Name == Str(test, "name") && t.Id != exceptId).Select(t => t.Json).ToListAsync();
+        return sameName.Any(j => TestKey(JsonNode.Parse(j)!.AsObject()) == key);
+    }
+
+    /// <summary>Checks one test and returns it in the shape the website expects, or null with the reason.</summary>
+    static JsonObject? NormalizeTest(JsonObject b, IEnumerable<string> departments, out string? error)
+    {
+        error = null;
+        var name = (Str(b, "name") ?? "").Trim();
+        if (name.Length is 0 or > 200) { error = "Test name is required (up to 200 characters)."; return null; }
+
+        var dept = ((Str(b, "department") ?? Str(b, "category")) ?? "").Trim();
+        var match = departments.FirstOrDefault(d => string.Equals(d, dept, StringComparison.OrdinalIgnoreCase));
+        if (match is null) { error = dept.Length == 0 ? "Choose a department." : $"Unknown department \"{dept}\"."; return null; }
+
+        var priceRaw = b["unitPrice"];
+        decimal price;
+        if (priceRaw is JsonValue pv && pv.TryGetValue<string>(out var priceText))
+        {
+            if (!decimal.TryParse(priceText.Replace(",", "").Replace("₹", "").Trim(), NumberStyles.Number, CultureInfo.InvariantCulture, out price)) { error = "Price must be a number."; return null; }
+        }
+        else price = Num(b, "unitPrice");
+        if (price < 0 || price > 10_000_000) { error = "Price must be between 0 and 1,00,00,000."; return null; }
+
+        var tat = 0m;
+        if (b["turnaroundTime"] is JsonValue tv)
+        {
+            if (tv.TryGetValue<string>(out var tatText)) { if (tatText.Trim().Length > 0 && !decimal.TryParse(tatText, NumberStyles.Number, CultureInfo.InvariantCulture, out tat)) { error = "Turnaround must be a whole number of days."; return null; } }
+            else tat = Num(b, "turnaroundTime");
+        }
+        if (tat < 0 || tat > 365 || tat != Math.Truncate(tat)) { error = "Turnaround must be a whole number of days between 0 and 365."; return null; }
+
+        string Field(string key, int max) => Cut((Str(b, key) ?? "").Trim(), max);
+        var accreditation = new JsonArray();
+        if (b["accreditation"] is JsonArray arr) foreach (var a in arr) { if (a?.ToString() is { Length: > 0 } s) accreditation.Add(Cut(s.Trim(), 100)); }
+        else foreach (var part in (Str(b, "accreditation") ?? "").Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) accreditation.Add(Cut(part, 100));
+
+        var active = true;
+        if (b["isActive"] is JsonValue av)
+        {
+            if (av.TryGetValue<bool>(out var flag)) active = flag;
+            else if (av.TryGetValue<string>(out var activeText) && activeText.Trim().Length > 0) active = !(activeText.Trim().ToLowerInvariant() is "no" or "false" or "0" or "inactive");
+        }
+
+        return new JsonObject
+        {
+            ["name"] = name,
+            ["category"] = match,
+            ["department"] = match,
+            ["subcategory"] = Field("subcategory", 200) is { Length: > 0 } sub ? sub : Field("productMaterial", 200),
+            ["description"] = Field("description", 1000),
+            ["unitPrice"] = Math.Round(price, 2),
+            ["turnaroundTime"] = (int)tat,
+            ["accreditation"] = accreditation,
+            ["methodology"] = Field("methodology", 200) is { Length: > 0 } m ? m : Field("method", 200),
+            ["sampleRequirements"] = Field("sampleRequirements", 200),
+            ["isActive"] = active,
+            ["popularity"] = 0
+        };
+    }
+
     // ---------------------------------------------------------------- reference data
     static void MapReference(WebApplication app)
     {
-        app.MapGet("/api/tests", async (AppDbContext db, string? department) =>
+        // ---- the test catalogue: every test the lab offers, with its price and details
+        app.MapGet("/api/tests", async (AppDbContext db, string? department, bool? includeInactive) =>
         {
-            var q = db.LabTests.AsNoTracking().Where(t => t.IsActive);
+            var q = db.LabTests.AsNoTracking().AsQueryable();
+            if (includeInactive != true) q = q.Where(t => t.IsActive);
             if (!string.IsNullOrWhiteSpace(department)) q = q.Where(t => t.Category == department);
             return Json(await q.OrderBy(t => t.Name).Select(t => t.Json).ToListAsync());
+        }).RequireAuthorization();
+
+        static async Task<bool> CanEditCatalogue(ClaimsPrincipal u, SettingsService settings) =>
+            RoleOf(u) is "admin" or "management" || (RoleOf(u) == "sales" && await settings.GetBool(SettingsService.SalesCanEditCatalogue, false));
+
+        app.MapPost("/api/tests", async (JsonObject body, ClaimsPrincipal u, AppDbContext db, SettingsService settings) =>
+        {
+            if (!await CanEditCatalogue(u, settings)) return Results.StatusCode(403);
+            var departments = await ActiveDepartments(db);
+            var test = NormalizeTest(body, departments, out var error);
+            if (test is null) return Bad(error!);
+            if (await IsDuplicateTest(db, test, null)) return Results.Conflict(new { error = "A test with the same name, department, product and method already exists." });
+
+            var now = DateTime.UtcNow;
+            test["id"] = "test-" + Guid.NewGuid().ToString("N")[..12];
+            test["createdAt"] = Iso(now);
+            test["updatedAt"] = Iso(now);
+            db.LabTests.Add(new LabTest { Id = Str(test, "id")!, Name = Str(test, "name")!, Category = Str(test, "category")!, IsActive = test["isActive"]!.GetValue<bool>(), Json = test.ToJsonString() });
+            Audit(db, EmailOf(u), "Test added", "Catalogue", Str(test, "name")!);
+            await db.SaveChangesAsync();
+            return Results.Content(test.ToJsonString(), "application/json", statusCode: 201);
+        }).RequireAuthorization();
+
+        app.MapPut("/api/tests/{id}", async (string id, JsonObject body, ClaimsPrincipal u, AppDbContext db, SettingsService settings) =>
+        {
+            if (!await CanEditCatalogue(u, settings)) return Results.StatusCode(403);
+            var row = await db.LabTests.FindAsync(id);
+            if (row is null) return Results.NotFound();
+            var departments = await db.Departments.AsNoTracking().Select(d => d.Name).ToListAsync();   // an existing test may sit in a switched-off department
+            var test = NormalizeTest(body, departments, out var error);
+            if (test is null) return Bad(error!);
+            if (await IsDuplicateTest(db, test, id)) return Results.Conflict(new { error = "Another test already has the same name, department, product and method." });
+
+            var old = JsonNode.Parse(row.Json)!.AsObject();
+            test["id"] = id;
+            test["createdAt"] = old["createdAt"]?.DeepClone();
+            test["updatedAt"] = Iso(DateTime.UtcNow);
+            row.Name = Str(test, "name")!; row.Category = Str(test, "category")!; row.IsActive = test["isActive"]!.GetValue<bool>(); row.Json = test.ToJsonString();
+            Audit(db, EmailOf(u), "Test changed", "Catalogue", row.Name);
+            await db.SaveChangesAsync();
+            return Results.Content(row.Json, "application/json");
+        }).RequireAuthorization();
+
+        // Deleting a test never changes quotations already made: each quote keeps its own copy of the test lines
+        app.MapDelete("/api/tests/{id}", async (string id, ClaimsPrincipal u, AppDbContext db, SettingsService settings) =>
+        {
+            if (!await CanEditCatalogue(u, settings)) return Results.StatusCode(403);
+            var row = await db.LabTests.FindAsync(id);
+            if (row is null) return Results.NotFound();
+            db.LabTests.Remove(row);
+            Audit(db, EmailOf(u), "Test deleted", "Catalogue", row.Name);
+            await db.SaveChangesAsync();
+            return Results.NoContent();
+        }).RequireAuthorization();
+
+        // Load many tests at once (the website turns a spreadsheet saved as CSV into this list)
+        app.MapPost("/api/tests/import", async (JsonObject body, ClaimsPrincipal u, AppDbContext db, SettingsService settings) =>
+        {
+            if (!await CanEditCatalogue(u, settings)) return Results.StatusCode(403);
+            if (body["rows"] is not JsonArray rows) return Bad("Send the tests as a list called rows.");
+            if (rows.Count > 5000) return Bad("Import at most 5,000 tests at a time.");
+
+            var departments = await ActiveDepartments(db);
+            var existing = await db.LabTests.AsNoTracking().Select(t => t.Json).ToListAsync();
+            var seen = existing.Select(j => TestKey(JsonNode.Parse(j)!.AsObject())).ToHashSet();
+            var errors = new List<object>();
+            var created = 0; var skipped = 0; var rowNumber = 0;
+            var now = DateTime.UtcNow;
+            foreach (var node in rows)
+            {
+                rowNumber++;
+                if (node is not JsonObject raw) { errors.Add(new { row = rowNumber, message = "Not a test row." }); continue; }
+                var test = NormalizeTest(raw, departments, out var error);
+                if (test is null) { errors.Add(new { row = rowNumber, message = error }); continue; }
+                if (!seen.Add(TestKey(test))) { skipped++; continue; }
+                test["id"] = "test-" + Guid.NewGuid().ToString("N")[..12];
+                test["createdAt"] = Iso(now);
+                test["updatedAt"] = Iso(now);
+                db.LabTests.Add(new LabTest { Id = Str(test, "id")!, Name = Str(test, "name")!, Category = Str(test, "category")!, IsActive = test["isActive"]!.GetValue<bool>(), Json = test.ToJsonString() });
+                created++;
+            }
+            if (created > 0) Audit(db, EmailOf(u), "Tests imported", "Catalogue", $"{created} added, {skipped} already there, {errors.Count} rows with problems");
+            await db.SaveChangesAsync();
+            return Results.Ok(new { created, skipped, errors });
         }).RequireAuthorization();
 
         app.MapGet("/api/departments", async (AppDbContext db) => Results.Ok(await ActiveDepartments(db))).RequireAuthorization();

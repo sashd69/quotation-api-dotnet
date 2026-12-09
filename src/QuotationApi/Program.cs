@@ -341,6 +341,7 @@ app.MapGet("/api/public-settings", async (SettingsService settings, AppDbContext
 {
     allowSelfSignup = await settings.GetBool(SettingsService.AllowSelfSignup, true),
     selfApproval = await settings.GetBool(SettingsService.SelfApproval, false),
+    salesCanEditCatalogue = await settings.GetBool(SettingsService.SalesCanEditCatalogue, false),
     firstRun = desktop && !await db.Users.AnyAsync(u => u.Role != "admin"),
     signupRoles = desktop ? new[] { "sales" } : new[] { "sales", "support" },
     showDemoAccounts = app.Configuration.GetValue("Seed:DemoUsers", isDev && !desktop)

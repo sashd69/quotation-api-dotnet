@@ -449,3 +449,148 @@ public class OneLaptopTests : IDisposable
         Assert.Contains(quotes.EnumerateArray(), q => q.GetProperty("id").GetString() == quoteId);
     }
 }
+
+public class CatalogueManagementTests
+{
+    private static object Test(string name = "Protein", string dept = "Materials", decimal price = 7500, string method = "Kjeldahl") => new
+    {
+        name, department = dept, subcategory = "Bakery products", methodology = method, unitPrice = price, turnaroundTime = 8,
+        sampleRequirements = "500 g", description = "Crude protein", accreditation = "NABL, ISO 17025"
+    };
+
+    [Fact]
+    public async Task Tests_can_be_added_changed_and_deleted_by_people_allowed_to_edit_the_catalogue()
+    {
+        using var f = new ApiFactory();
+        var sales = await f.SignedIn("sales@shivaanalyticals.com");
+        var mgmt = await f.SignedIn("management@shivaanalyticals.com");
+        var admin = await f.SignedIn("admin@shivaanalyticals.com");
+
+        // by default a salesperson may only read the catalogue
+        Assert.Equal(HttpStatusCode.Forbidden, (await sales.PostAsJsonAsync("/api/tests", Test())).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/admin/settings/catalogue.salesCanEdit", new { value = "true" })).StatusCode);
+
+        var created = await sales.PostAsJsonAsync("/api/tests", Test());
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var t = await created.Json();
+        var id = t.GetProperty("id").GetString();
+        Assert.Equal(7500m, t.GetProperty("unitPrice").GetDecimal());
+        Assert.Equal("Bakery products", t.GetProperty("subcategory").GetString());
+        Assert.Equal(2, t.GetProperty("accreditation").GetArrayLength());
+
+        Assert.Equal(HttpStatusCode.Conflict, (await sales.PostAsJsonAsync("/api/tests", Test())).StatusCode);   // same test twice
+
+        var changed = await sales.PutAsJsonAsync($"/api/tests/{id}", Test(price: 8200));
+        Assert.Equal(8200m, (await changed.Json()).GetProperty("unitPrice").GetDecimal());
+
+        var all = await (await sales.GetAsync("/api/tests")).Json();
+        Assert.Contains(all.EnumerateArray(), x => x.GetProperty("id").GetString() == id);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await mgmt.DeleteAsync($"/api/tests/{id}")).StatusCode);
+        Assert.DoesNotContain((await (await sales.GetAsync("/api/tests")).Json()).EnumerateArray(), x => x.GetProperty("id").GetString() == id);
+        Assert.Equal(HttpStatusCode.NotFound, (await sales.DeleteAsync($"/api/tests/{id}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Bad_tests_are_refused_with_a_reason()
+    {
+        using var f = new ApiFactory();
+        var admin = await f.SignedIn("admin@shivaanalyticals.com");
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/tests", Test(name: ""))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/tests", Test(dept: "Nowhere"))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/tests", Test(price: -5))).StatusCode);
+        var res = await admin.PostAsJsonAsync("/api/tests", new { name = "X", department = "Materials", unitPrice = 10, turnaroundTime = 2.5 });
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+    }
+
+    [Fact]
+    public async Task Many_tests_can_be_imported_at_once_with_duplicates_and_mistakes_reported()
+    {
+        using var f = new ApiFactory();
+        var admin = await f.SignedIn("admin@shivaanalyticals.com");
+        await admin.PostAsJsonAsync("/api/tests", Test("Moisture", "Materials", 500, "Oven drying"));
+
+        var rows = new object[]
+        {
+            new { name = "Fat", department = "Materials", unitPrice = "1,200", turnaroundTime = "5", methodology = "Soxhlet" },                // price typed with a comma
+            new { name = "Moisture", department = "materials", unitPrice = 500, methodology = "Oven drying", subcategory = "Bakery products" }, // already there (department spelled in lower case)
+            Test("Moisture", "Materials", 500, "Oven drying"),                                                                                 // already there
+            new { name = "Moisture", department = "Materials", unitPrice = 450, methodology = "Oven drying", subcategory = "Dairy" },          // same name but a different product: a new test
+            new { name = "Ash", department = "Environmental", unitPrice = 300 },
+            new { name = "", department = "Materials", unitPrice = 100 },                                                                       // no name
+            new { name = "Lead", department = "Atlantis", unitPrice = 900 },                                                                    // unknown department
+            new { name = "Zinc", department = "Materials", unitPrice = "abc" },                                                                 // price not a number
+            new { name = "Fat", department = "Materials", unitPrice = 1200, methodology = "Soxhlet" },                                          // repeat inside the file
+        };
+        var res = await admin.PostAsJsonAsync("/api/tests/import", new { rows });
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        var r = await res.Json();
+        Assert.Equal(3, r.GetProperty("created").GetInt32());   // Fat, Moisture for dairy, Ash
+        Assert.Equal(3, r.GetProperty("skipped").GetInt32());   // two Moisture rows that already exist, and the repeated Fat
+        var problems = r.GetProperty("errors").EnumerateArray().Select(e => e.GetProperty("row").GetInt32()).ToArray();
+        Assert.Equal(new[] { 6, 7, 8 }, problems);
+
+        var fat = (await (await admin.GetAsync("/api/tests")).Json()).EnumerateArray().First(x => x.GetProperty("name").GetString() == "Fat");
+        Assert.Equal(1200m, fat.GetProperty("unitPrice").GetDecimal());
+        Assert.Equal(5, fat.GetProperty("turnaroundTime").GetInt32());
+    }
+
+    [Fact]
+    public async Task A_thousand_tests_import_quickly()
+    {
+        using var f = new ApiFactory();
+        var admin = await f.SignedIn("admin@shivaanalyticals.com");
+        var rows = Enumerable.Range(1, 1000).Select(i => (object)new { name = $"Parameter {i}", department = "Materials", unitPrice = 100 + i, methodology = "IS 1234" }).ToArray();
+        var started = DateTime.UtcNow;
+        var res = await admin.PostAsJsonAsync("/api/tests/import", new { rows });
+        Assert.Equal(1000, (await res.Json()).GetProperty("created").GetInt32());
+        Assert.True((DateTime.UtcNow - started).TotalSeconds < 20);
+        Assert.True((await (await admin.GetAsync("/api/tests")).Json()).GetArrayLength() >= 1000);
+    }
+
+    [Fact]
+    public async Task Inactive_tests_are_hidden_from_quotes_but_kept_in_the_catalogue()
+    {
+        using var f = new ApiFactory();
+        var admin = await f.SignedIn("admin@shivaanalyticals.com");
+        var id = (await (await admin.PostAsJsonAsync("/api/tests", Test("Old test"))).Json()).GetProperty("id").GetString();
+        await admin.PutAsJsonAsync($"/api/tests/{id}", new { name = "Old test", department = "Materials", unitPrice = 7500, subcategory = "Bakery products", methodology = "Kjeldahl", isActive = false });
+        Assert.DoesNotContain((await (await admin.GetAsync("/api/tests")).Json()).EnumerateArray(), x => x.GetProperty("id").GetString() == id);
+        Assert.Contains((await (await admin.GetAsync("/api/tests?includeInactive=true")).Json()).EnumerateArray(), x => x.GetProperty("id").GetString() == id);
+    }
+}
+
+public class LaptopCatalogueTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "laptop-cat-" + Guid.NewGuid().ToString("N"));
+    public void Dispose() { try { Directory.Delete(_root, true); } catch { } }
+
+    private ApiFactory Laptop() => new()
+    {
+        EnvName = "Production",
+        Extra = new() { ["App:DesktopMode"] = "true", ["App:DataFolder"] = Path.Combine(_root, "Data"), ["App:BackupFolder"] = Path.Combine(_root, "Backups") }
+    };
+
+    [Fact]
+    public async Task The_laptop_version_starts_with_no_tests_and_the_owner_adds_their_own_for_good()
+    {
+        string testId;
+        using (var f = Laptop())
+        {
+            await f.CreateClient().PostAsJsonAsync("/auth/register", new { firstName = "Dad", lastName = "Owner", email = "dad@example.com", password = "my-long-password", role = "sales" });
+            var dad = await f.SignedIn("dad@example.com", "my-long-password");
+            Assert.Equal(0, (await (await dad.GetAsync("/api/tests")).Json()).GetArrayLength());            // no sample tests
+            Assert.True((await (await f.CreateClient().GetAsync("/api/public-settings")).Json()).GetProperty("salesCanEditCatalogue").GetBoolean());
+
+            var res = await dad.PostAsJsonAsync("/api/tests", new { name = "Protein", department = "Pharmaceutical", unitPrice = 7500, methodology = "Kjeldahl", turnaroundTime = 8 });
+            Assert.Equal(HttpStatusCode.Created, res.StatusCode);
+            testId = (await res.Json()).GetProperty("id").GetString()!;
+        }
+
+        using var again = Laptop();   // closed and reopened: the test is still there, and sample tests have not come back
+        var dad2 = await again.SignedIn("dad@example.com", "my-long-password");
+        var tests = await (await dad2.GetAsync("/api/tests")).Json();
+        Assert.Equal(1, tests.GetArrayLength());
+        Assert.Equal(testId, tests[0].GetProperty("id").GetString());
+    }
+}
